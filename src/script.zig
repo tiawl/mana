@@ -195,7 +195,13 @@ const Script = struct {
         const MSG_NPOS = -1;
         const MSG_LEN = 1;
         self.vm.doString(user_config_script) catch |err| {
-            const msg = if (self.vm.getTop() > 0) self.vm.toString(MSG_NPOS) catch "Unknown error" else "Unknown error";
+            var msg: [:0]const u8 = "Unknown error";
+            var lua_err: ?*log.LuaError = null;
+            if (self.vm.getTop() > 0) {
+                if (self.vm.typeOf(MSG_NPOS) == .userdata) {
+                    lua_err = self.vm.toUserdata(log.LuaError, MSG_NPOS) catch null;
+                } else msg = self.vm.toString(MSG_NPOS) catch msg;
+            }
             var lines: std.ArrayList([]const u8) = .empty;
             var raw = false;
             defer lines.deinit();
@@ -213,6 +219,8 @@ const Script = struct {
                 i += 1;
             }
 
+            if (lua_err) |l| l.raise(if (raw) &.{user_config_script} else lines.items);
+
             switch (err) {
                 error.LuaSyntax, error.LuaRuntime => if (raw) {
                     log.err(error.BuildContextLuaDoString, "Occured when running the build script", .{ .script = user_config_script, .msg = msg, .err = @errorName(err) });
@@ -229,7 +237,12 @@ const Script = struct {
         }
         self.vm.remove(BUILDTABLE_NPOS);
         self.vm.pushValue(BUILD_INSTANCE_NPOS);
-        self.vm.call(.{ .args = 1, .results = 0 });
+        self.vm.protectedCall(.{ .args = 1, .results = 0 }) catch {
+            // TODO: check for LuaError
+            const msg = self.vm.toString(-1) catch "Unknown error in user config";
+            self.vm.pop(1);
+            log.err(error.BuildContextLuaError, "Lua error inside user config", .{ .message = msg });
+        };
         self.vm.pop(BUILD_INSTANCE_LEN);
     }
 

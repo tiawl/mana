@@ -204,12 +204,14 @@ fn buildClientModule(builder: *std.Build, target: std.Build.ResolvedTarget, opti
     });
 }
 
-fn buildLogModule(builder: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
+fn buildLogModule(builder: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, zlua_mod: *std.Build.Module) *std.Build.Module {
     return builder.createModule(.{
         .root_source_file = builder.path(builder.pathResolve(&.{ "src", "log.zig" })),
         .target = target,
         .optimize = optimize,
-        .imports = &.{},
+        .imports = &.{
+            .{ .name = "zlua", .module = zlua_mod },
+        },
     });
 }
 
@@ -317,8 +319,8 @@ fn buildManaExecutable(builder: *std.Build, target: std.Build.ResolvedTarget, op
     const jq_mod = try buildJQModule(builder, target, optimize, translate_c_dep);
     const docker_mod = buildDockerModule(builder, target, optimize, options_mod, protobuf_mod, buildkit_mod, jq_mod);
     const client_mod = buildClientModule(builder, target, optimize, docker_mod, jq_mod);
-    const log_mod = buildLogModule(builder, target, optimize);
     const zlua_mod = buildZluaModule(builder, target, optimize);
+    const log_mod = buildLogModule(builder, target, optimize, zlua_mod);
     const jl_mod = buildJsonLuaModule(builder, target, optimize, zlua_mod);
     const scheduler_mod = buildSchedulerModule(builder, target, optimize, client_mod, jq_mod, zlua_mod, jl_mod, log_mod);
     const ffi_mod = buildFfiModule(builder, target, optimize, translate_c_dep, zlua_mod, log_mod);

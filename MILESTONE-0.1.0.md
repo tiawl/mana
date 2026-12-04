@@ -3,9 +3,7 @@
   - remove jq dependency
   - remove src/client.zig and dispatch its content
   - write tests for warning
-  - add log level:
-    - add more debug and informations
-    - configure hook ?
+  - add log level: add more debug and informations
 - main quest:
   - ffi implementation:
     - finish ok test:
