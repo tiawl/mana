@@ -1,5 +1,9 @@
+function run:getPlatform(outputs, build_data)
+    io.stderr:write(outputs.get_docker_version[1].Platform.Name .. "\n")
+end
+
 function build:getPlatform()
     newDockerTask("get_docker_version", "v1.56", "/unknown", "GET", JSON_EMPTY_OBJECT)
-    newJsonQueryTask("get_platform", ".get_docker_version[0] | stderr")
+    newCustomTask("get_platform", getPlatform, nil)
     taskDependsOn("get_platform", "get_docker_version")
 end

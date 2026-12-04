@@ -3,9 +3,8 @@
   - remove jq dependency
   - remove src/client.zig and dispatch its content
   - write tests for warning
-  - add log level:
-    - add more debug and informations
-    - configure hook ?
+  - add log level: add more debug and informations
+  - check if some fatal could be err
 - main quest:
   - ffi implementation:
     - finish ok test:
@@ -18,7 +17,6 @@
       - Cleaner pointer/array indexing and arithmetic edge cases.
       - Fuller variadic support and easier vararg handling.
       - Better support for anonymous structs/unions, flexible array members, and some GCC/MSVC attributes that LuaJIT accepts.
-      - should we use vm.raiseError() instead of log.err for Lua errors ?
   - test ffi error cases
   - add teal support:
     ```

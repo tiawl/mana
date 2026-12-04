@@ -15,20 +15,20 @@ pub fn deinit() void {
     singleton.deinit();
 }
 
-pub fn taskDependsOn(child_id: []const u8, parent_id: []const u8) void {
-    singleton.taskDependsOn(child_id, parent_id);
+pub fn taskDependsOn(child_id: []const u8, parent_id: []const u8) error{UndefinedChildTaskId, UndefinedParentTaskId}!void {
+    try singleton.taskDependsOn(child_id, parent_id);
 }
 
-pub fn newJSONQueryTask(id: []const u8, filter: []const u8) void {
-    singleton.newJSONQueryTask(id, filter);
+pub fn newJSONQueryTask(id: []const u8, filter: []const u8) error{DuplicatedTaskId}!void {
+    try singleton.newJSONQueryTask(id, filter);
 }
 
-pub fn newRequestTask(id: []const u8, input: c.jv) void {
-    singleton.newRequestTask(id, input);
+pub fn newRequestTask(id: []const u8, input: c.jv) error{DuplicatedTaskId}!void {
+    try singleton.newRequestTask(id, input);
 }
 
-pub fn newCustomTask(id: []const u8, thread: *zlua.Lua, func_ref: i32, build_data_ref: i32) void {
-    singleton.newCustomTask(id, thread, func_ref, build_data_ref);
+pub fn newCustomTask(id: []const u8, thread: *zlua.Lua, func_ref: i32, build_data_ref: i32) error{DuplicatedTaskId}!void {
+    try singleton.newCustomTask(id, thread, func_ref, build_data_ref);
 }
 
 pub fn run() void {
@@ -94,12 +94,17 @@ const CustomTask = struct {
             _ = self.thread.getIndexRaw(zlua.registry_index, self.build_data_ref);
         } else self.thread.pushNil();
 
-        const MSG_NPOS = -1;
-        const MSG_LEN = 1;
-        const status, _ = self.thread.resumeThread(null, 3) catch |err| {
-            const msg = if (self.thread.getTop() > 0) self.thread.toString(MSG_NPOS) catch "Unknown error" else "Unknown error";
-            defer self.thread.pop(MSG_LEN);
-
+        const TOP_OF_STACK = -1;
+        const status, const nresults = self.thread.resumeThread(null, 3) catch |err| {
+            var msg: [:0]const u8 = "Unknown error";
+            var lua_err: ?*log.LuaError = null;
+            if (self.thread.getTop() > 0) {
+                if (self.thread.typeOf(TOP_OF_STACK) == .userdata) {
+                    lua_err = self.thread.toUserdata(log.LuaError, TOP_OF_STACK) catch null;
+                } else msg = self.thread.toString(TOP_OF_STACK) catch msg;
+            }
+            self.thread.pop(1);
+            if (lua_err) |l| l.raise();
             switch (err) {
                 error.LuaRuntime => log.err(error.RunContextLuaResumeThread, "Occured when running custom task", .{ .msg = msg, .task = self.id, .err = @errorName(err) }),
                 else => log.fatal(err, "Occured when running custom task", .{ .msg = msg, .task = self.id }),
@@ -107,13 +112,16 @@ const CustomTask = struct {
         };
         if (status != .ok) log.fatal(error.RunContextYield, "The thread running the custom task yields", .{ .task = self.id });
 
-        self.output = jl.jsonFromLua(self.thread, RETURNED_VALUE) catch |err| switch (err) {
-            error.UnsupportedLuaType => log.err(error.RunContextUnsupportedLuaType, "Occured when reading and converting to Json the returned value from function used by custom stask from Lua thread stack", .{ .task = self.id }),
-            error.UnsupportedLuaKeyType => log.err(error.RunContextUnsupportedLuaKeyType, "Occured when reading and converting to Json the returned value from function used by custom stask from Lua thread stack", .{ .task = self.id }),
-            else => log.fatal(err, "Occured when reading and converting to Json the returned value from function used by custom stask from Lua thread stack", .{ .task = self.id }),
-        };
-
-        self.thread.pop(1);
+        if (nresults == 0) {
+            self.output = .null;
+        } else {
+            self.output = jl.jsonFromLua(self.thread, RETURNED_VALUE) catch |err| switch (err) {
+                error.UnsupportedLuaType => log.lua.err(self.thread, error.RunContextUnsupportedLuaType, "Occured when reading and converting to Json the returned value from function used by custom stask from Lua thread stack", .{ .task = self.id }),
+                error.UnsupportedLuaKeyType => log.lua.err(self.thread, error.RunContextUnsupportedLuaKeyType, "Occured when reading and converting to Json the returned value from function used by custom stask from Lua thread stack", .{ .task = self.id }),
+                else => log.fatal(err, "Occured when reading and converting to Json the returned value from function used by custom stask from Lua thread stack", .{ .task = self.id }),
+            };
+            self.thread.pop(nresults);
+        }
     }
 
     pub fn getOutput(ptr: *const anyopaque) ?*const std.json.Value {
@@ -392,16 +400,17 @@ const Scheduler = struct {
         client.deinit();
     }
 
-    fn taskDependsOn(self: *@This(), child_id: []const u8, parent_id: []const u8) void {
-        if (!self.tasks.contains(child_id)) log.err(error.UndefinedChildTaskId, "Undefined child task id", .{});
-        if (!self.tasks.contains(parent_id)) log.err(error.UndefinedParentTaskId, "Undefined parent task id", .{});
+    fn taskDependsOn(self: *@This(), child_id: []const u8, parent_id: []const u8) error{UndefinedChildTaskId, UndefinedParentTaskId}!void {
+        if (!self.tasks.contains(child_id)) return error.UndefinedChildTaskId;
+        if (!self.tasks.contains(parent_id)) return error.UndefinedParentTaskId;
         self.tasks.get(child_id).?.dependsOn(self.tasks.get(parent_id).?);
     }
 
-    fn addTask(self: *@This(), id: []const u8, task_ptr: *Task) void {
+    fn addTask(self: *@This(), id: []const u8, task_ptr: *Task) error{DuplicatedTaskId}!void {
         if (self.tasks.contains(id)) {
             task_ptr.deinit();
-            log.err(error.DuplicatedTaskId, "Duplicated task id", .{ .task = id });
+            self.gpa.destroy(task_ptr);
+            return error.DuplicatedTaskId;
         }
         task_ptr.init(self.arena_instance, self.gpa, self.io);
         self.init_task.dependsOn(task_ptr);
@@ -409,25 +418,25 @@ const Scheduler = struct {
         self.tasks.put(duped, task_ptr) catch |err| log.fatal(err, "Occured when adding the task", .{ .task = id });
     }
 
-    pub fn newJSONQueryTask(self: *@This(), id: []const u8, filter: []const u8) void {
+    pub fn newJSONQueryTask(self: *@This(), id: []const u8, filter: []const u8) error{DuplicatedTaskId}!void {
         const instance = self.arena.create(JSONQueryTask) catch |err| log.fatal(err, "Occured when creating JSON query task", .{ .task = id });
         const task_ptr = self.gpa.create(Task) catch |err| log.fatal(err, "Occured when creating JSON query task interface", .{ .task = id });
         task_ptr.* = instance.task(self.gpa, id, filter, &self.tasks) catch |err| log.fatal(err, "Occured when implementing JSON query task", .{ .task = id });
-        self.addTask(id, task_ptr);
+        try self.addTask(id, task_ptr);
     }
 
-    pub fn newRequestTask(self: *@This(), id: []const u8, input: c.jv) void {
+    pub fn newRequestTask(self: *@This(), id: []const u8, input: c.jv) error{DuplicatedTaskId}!void {
         const instance = self.arena.create(RequestTask) catch |err| log.fatal(err, "Occured when creating Request task: \"{s}\"", .{ .task = id });
         const task_ptr = self.gpa.create(Task) catch |err| log.fatal(err, "Occured when creating Request task interface: \"{s}\"", .{ .task = id });
         task_ptr.* = instance.task(self.gpa, id, input) catch |err| log.fatal(err, "Occured when implementing Request task", .{ .task = id });
-        self.addTask(id, task_ptr);
+        try self.addTask(id, task_ptr);
     }
 
-    pub fn newCustomTask(self: *@This(), id: []const u8, thread: *zlua.Lua, func_ref: i32, build_data_ref: i32) void {
+    pub fn newCustomTask(self: *@This(), id: []const u8, thread: *zlua.Lua, func_ref: i32, build_data_ref: i32) error{DuplicatedTaskId}!void {
         const instance = self.arena.create(CustomTask) catch |err| log.fatal(err, "Occured when creating Custom task: \"{s}\"", .{ .task = id });
         const task_ptr = self.gpa.create(Task) catch |err| log.fatal(err, "Occured when creating Custom task interface: \"{s}\"", .{ .task = id });
         task_ptr.* = instance.task(self.arena, self.gpa, id, thread, func_ref, build_data_ref, &self.tasks) catch |err| log.fatal(err, "Occured when implementing Custom task", .{ .task = id });
-        self.addTask(id, task_ptr);
+        try self.addTask(id, task_ptr);
     }
 
     pub fn run(self: *@This()) void {

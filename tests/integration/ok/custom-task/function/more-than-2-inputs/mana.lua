@@ -1,5 +1,5 @@
 function run:hello(outputs, build_data, dummy, dummy2)
-    io.stderr:write(outputs["get_docker_version"][1]["Platform"]["Name"].."\n")
+    io.stderr:write(outputs.get_docker_version[1].Platform.Name .. "\n")
     io.stderr:write("Hello world !\n")
     io.stderr:write(build_data.sent.."\n")
     return {

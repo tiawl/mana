@@ -33,6 +33,17 @@ pub fn run() void {
 const lua = struct {
     const ffi = @import("ffi");
 
+    // TODO: we need coherence here errId body is here but __gc body is in log.zig
+    const err = struct {
+        fn id(vm: *zlua.Lua) i32 {
+            return singleton.errId(vm);
+        }
+
+        fn __gc(vm: *zlua.Lua) i32 {
+            return log.lua.__gc(vm);
+        }
+    };
+
     fn buildWrongContext(vm: *zlua.Lua) i32 {
         return singleton.buildWrongContext(vm);
     }
@@ -169,12 +180,22 @@ const Script = struct {
         self.vm.setGlobal("newMutex");
 
         const TOP_OF_STACK = -1;
+        const ERRTABLE_NPOS = -2;
         const BUILDTABLE_NPOS = -2;
         const RUNTABLE_NPOS = -2;
         const BUILD_INSTANCE_NPOS = -2;
         const BUILD_INSTANCE_LEN = 1;
 
         lua.ffi.setBuildGlobals(self.vm);
+
+        self.vm.newTable();
+        self.vm.pushValue(TOP_OF_STACK);
+        self.vm.setField(ERRTABLE_NPOS, "__index");
+        self.vm.pushFunction(zlua.wrap(lua.err.id));
+        self.vm.setField(ERRTABLE_NPOS, "id");
+        self.vm.pushFunction(zlua.wrap(lua.err.__gc));
+        self.vm.setField(ERRTABLE_NPOS, "__gc");
+        self.vm.setGlobal("err");
 
         self.vm.newTable();
         self.vm.pushValue(TOP_OF_STACK);
@@ -192,34 +213,20 @@ const Script = struct {
         _ = self.vm.getGlobal("build");
         self.vm.setMetatable(BUILD_INSTANCE_NPOS);
 
-        const MSG_NPOS = -1;
-        const MSG_LEN = 1;
         self.vm.doString(user_config_script) catch |err| {
-            const msg = if (self.vm.getTop() > 0) self.vm.toString(MSG_NPOS) catch "Unknown error" else "Unknown error";
-            var lines: std.ArrayList([]const u8) = .empty;
-            var raw = false;
-            defer lines.deinit();
-            defer self.vm.pop(MSG_LEN);
-            var i: u32 = 1;
-            var it = std.mem.splitScalar(u8, std.mem.trim(u8, user_config_script, "\n"), '\n');
-            while (it.next()) |line| {
-                lines.append(self.gpa, self.gpa.print("{d: <3}| {s}", .{ i, line }) catch {
-                    raw = true;
-                    break;
-                }) catch {
-                    raw = true;
-                    break;
-                };
-                i += 1;
+            var msg: [:0]const u8 = "Unknown error";
+            var lua_err: ?*log.LuaError = null;
+            if (self.vm.getTop() > 0) {
+                if (self.vm.typeOf(TOP_OF_STACK) == .userdata) {
+                    lua_err = self.vm.toUserdata(log.LuaError, TOP_OF_STACK) catch null;
+                } else msg = self.vm.toString(TOP_OF_STACK) catch msg;
             }
+            self.vm.pop(1);
+            if (lua_err) |l| l.raise();
 
             switch (err) {
-                error.LuaSyntax, error.LuaRuntime => if (raw) {
-                    log.err(error.BuildContextLuaDoString, "Occured when running the build script", .{ .script = user_config_script, .msg = msg, .err = @errorName(err) });
-                } else log.err(error.BuildContextLuaDoString, "Occured when running the build script", .{ .script = lines.items, .msg = msg, .err = @errorName(err) }),
-                else => if (raw) {
-                    log.fatal(err, "Occured when running the build script", .{ .script = user_config_script, .msg = msg });
-                } else log.fatal(err, "Occured when running the build script", .{ .script = lines.items, .msg = msg }),
+                error.LuaSyntax, error.LuaRuntime => log.err(error.BuildContextLuaDoString, "Occured when running the build script", .{ .script = user_config_script, .msg = msg, .err = @errorName(err) }),
+                else => log.fatal(err, "Occured when running the build script", .{ .script = user_config_script, .msg = msg }),
             }
         };
 
@@ -229,7 +236,18 @@ const Script = struct {
         }
         self.vm.remove(BUILDTABLE_NPOS);
         self.vm.pushValue(BUILD_INSTANCE_NPOS);
-        self.vm.call(.{ .args = 1, .results = 0 });
+        self.vm.protectedCall(.{ .args = 1, .results = 0 }) catch {
+            var msg: [:0]const u8 = "Unknown error";
+            var lua_err: ?*log.LuaError = null;
+            if (self.vm.getTop() > 0) {
+                if (self.vm.typeOf(TOP_OF_STACK) == .userdata) {
+                    lua_err = self.vm.toUserdata(log.LuaError, TOP_OF_STACK) catch null;
+                } else msg = self.vm.toString(TOP_OF_STACK) catch msg;
+            }
+            self.vm.pop(1);
+            if (lua_err) |l| l.raise();
+            log.err(error.BuildContextLuaError, "Lua error inside user config", .{ .message = msg });
+        };
         self.vm.pop(BUILD_INSTANCE_LEN);
     }
 
@@ -263,13 +281,13 @@ const Script = struct {
 
     pub fn buildWrongContext(self: *@This(), vm: *zlua.Lua) i32 {
         _ = .{ self, vm };
-        log.err(error.BuildContextWrongContext, "You can't run this function in the build context", .{});
+        log.lua.err(vm, error.BuildContextWrongContext, "You can't run this function in the build context", .{});
         return 0;
     }
 
     pub fn runWrongContext(self: *@This(), vm: *zlua.Lua) i32 {
         _ = .{ self, vm };
-        log.err(error.RunContextWrongContext, "You can't run this function in the run context", .{});
+        log.lua.err(vm, error.RunContextWrongContext, "You can't run this function in the run context", .{});
         return 0;
     }
 
@@ -280,19 +298,26 @@ const Script = struct {
         const METHOD = 3;
         const PARAMETERS = 4;
         const gpa = vm.allocator();
-        if (vm.typeOf(API_VERSION) != .string) log.err(error.ClientDockerApiVersionExpectedString, "Docker API version argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(API_VERSION) });
-        if (vm.typeOf(ENDPOINT) != .string) log.err(error.ClientDockerEndpointExpectedString, "Docker endpoint argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(ENDPOINT) });
-        if (vm.typeOf(METHOD) != .string) log.err(error.ClientDockerHttpMethodExpectedString, "HTTP method argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(METHOD) });
+        var buf: [64]u8 = undefined;
+        if (vm.typeOf(API_VERSION) != .string) log.lua.err(vm, error.ClientDockerApiVersionExpectedString, "Docker API version argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(API_VERSION) });
+        if (vm.typeOf(ENDPOINT) != .string) log.lua.err(vm, error.ClientDockerEndpointExpectedString, "Docker endpoint argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(ENDPOINT) });
+        if (vm.typeOf(METHOD) != .string) log.lua.err(vm, error.ClientDockerHttpMethodExpectedString, "HTTP method argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(METHOD) });
         const api_version = vm.toString(API_VERSION) catch |err| log.fatal(err, "Occured when reading Docker API version argument from main Lua VM stack", @src());
+        // TODO: remove matching error from docker.zig
+        if (!std.mem.startsWith(u8, api_version, "v")) log.lua.err(vm, error.ClientDockerUnknownDockerApiVersion, "Docker API version argument must start with 'v'", .{ .src =  @src(), .version = api_version });
+        const sem_version_str = std.fmt.bufPrint(&buf, "{s}.0", .{api_version[1..]}) catch |err| log.fatal(err, "Occured when allocating for Docker API version check", .{ .src =  @src(), .version = api_version });
+        _ = std.SemanticVersion.parse(sem_version_str) catch log.lua.err(vm, error.ClientDockerUnknownDockerApiVersion, "Docker API version argument is not a valid version", .{ .src = @src(), .version = api_version });
         const endpoint = vm.toString(ENDPOINT) catch |err| log.fatal(err, "Occured when reading Docker endpoint argument from main Lua VM stack", @src());
         const method = vm.toString(METHOD) catch |err| log.fatal(err, "Occured when reading HTTP method argument from main Lua VM stack", @src());
+        // TODO: remove matching error from docker.zig
+        if (std.meta.stringToEnum(std.http.Method, method) == null) log.lua.err(vm, error.ClientDockerUnknownHttpMethod, "HTTP method argument is not a known HTTP method", .{ .src = @src(), .method = method });
         var parameters = jl.jsonFromLua(vm, PARAMETERS) catch |err| switch (err) {
-            error.UnsupportedLuaType => log.err(error.ClientDockerParametersUnsupportedLuaType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", @src()),
-            error.UnsupportedLuaKeyType => log.err(error.ClientDockerParametersUnsupportedLuaKeyType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", @src()),
+            error.UnsupportedLuaType => log.lua.err(vm, error.ClientDockerParametersUnsupportedLuaType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", @src()),
+            error.UnsupportedLuaKeyType => log.lua.err(vm, error.ClientDockerParametersUnsupportedLuaKeyType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", @src()),
             else => log.fatal(err, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", @src()),
         };
         defer jl.free(gpa, &parameters);
-        if (std.meta.activeTag(parameters) != .object) log.err(error.ClientDockerParametersUnexpectedJsonKind, "Parameters argument must be an object json kind", .{ .json_kind = std.meta.activeTag(parameters), .src = @src() });
+        if (std.meta.activeTag(parameters) != .object) log.lua.err(vm, error.ClientDockerParametersUnexpectedJsonKind, "Parameters argument must be an object json kind", .{ .json_kind = std.meta.activeTag(parameters), .src = @src() });
         const source = gpa.printSentinel("{f}", .{std.json.fmt(.{
             .docker = .{
                 .version = api_version,
@@ -318,19 +343,24 @@ const Script = struct {
         const TAG = 3;
         const PARAMETERS = 4;
         const gpa = vm.allocator();
-        if (vm.typeOf(API_VERSION) != .string) log.err(error.ClientDockerBuildApiVersionExpectedString, "Docker API version argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(API_VERSION) });
-        if (vm.typeOf(CONTEXT) != .string) log.err(error.ClientDockerBuildContextExpectedString, "Docker context argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(CONTEXT) });
-        if (vm.typeOf(TAG) != .string) log.err(error.ClientDockerBuildTagExpectedString, "Tag argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(TAG) });
+        var buf: [64]u8 = undefined;
+        if (vm.typeOf(API_VERSION) != .string) log.lua.err(vm, error.ClientDockerBuildApiVersionExpectedString, "Docker API version argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(API_VERSION) });
+        if (vm.typeOf(CONTEXT) != .string) log.lua.err(vm, error.ClientDockerBuildContextExpectedString, "Docker context argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(CONTEXT) });
+        if (vm.typeOf(TAG) != .string) log.lua.err(vm, error.ClientDockerBuildTagExpectedString, "Tag argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(TAG) });
         const api_version = vm.toString(API_VERSION) catch |err| log.fatal(err, "Occured when reading Docker API version argument from main Lua VM stack", @src());
+        // TODO: remove matching error from docker.zig
+        if (!std.mem.startsWith(u8, api_version, "v")) log.lua.err(vm, error.ClientDockerBuildUnknownDockerApiVersion, "Docker API version argument must start with 'v'", .{ .src = @src(), .version = api_version });
+        const sem_version_str = std.fmt.bufPrint(&buf, "{s}.0", .{api_version[1..]}) catch |err| log.fatal(err, "Occured when allocating for Docker API version check", .{ .src = @src(), .version = api_version });
+        _ = std.SemanticVersion.parse(sem_version_str) catch log.lua.err(vm, error.ClientDockerBuildUnknownDockerApiVersion, "Docker API version argument is not a valid version", .{ .src = @src(), .version = api_version });
         const context = vm.toString(CONTEXT) catch |err| log.fatal(err, "Occured when reading Docker context argument from main Lua VM stack", @src());
         const tag = vm.toString(TAG) catch |err| log.fatal(err, "Occured when reading tag argument from main Lua VM stack", @src());
         var parameters = jl.jsonFromLua(vm, PARAMETERS) catch |err| switch (err) {
-            error.UnsupportedLuaType => log.err(error.ClientDockerBuildParametersUnsupportedLuaType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", @src()),
-            error.UnsupportedLuaKeyType => log.err(error.ClientDockerBuildParametersUnsupportedLuaKeyType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", @src()),
+            error.UnsupportedLuaType => log.lua.err(vm, error.ClientDockerBuildParametersUnsupportedLuaType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", @src()),
+            error.UnsupportedLuaKeyType => log.lua.err(vm, error.ClientDockerBuildParametersUnsupportedLuaKeyType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", @src()),
             else => log.fatal(err, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", @src()),
         };
         defer jl.free(gpa, &parameters);
-        if (std.meta.activeTag(parameters) != .object) log.err(error.ClientDockerBuildParametersUnexpectedJsonKind, "Parameters argument must be an object json kind", .{ .json_kind = std.meta.activeTag(parameters), .src = @src() });
+        if (std.meta.activeTag(parameters) != .object) log.lua.err(vm, error.ClientDockerBuildParametersUnexpectedJsonKind, "Parameters argument must be an object json kind", .{ .json_kind = std.meta.activeTag(parameters), .src = @src() });
         const source = gpa.printSentinel("{f}", .{std.json.fmt(.{
             .docker_build = .{
                 .version = api_version,
@@ -353,17 +383,17 @@ const Script = struct {
         const FILTER = 1;
         const INPUT = 2;
         const gpa = vm.allocator();
-        if (vm.typeOf(FILTER) != .string) log.err(error.ClientJsonQueryFilterExpectedString, "Filter argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(FILTER) });
+        if (vm.typeOf(FILTER) != .string) log.lua.err(vm, error.ClientJsonQueryFilterExpectedString, "Filter argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(FILTER) });
         const filter = vm.toString(FILTER) catch |err| log.fatal(err, "Occured when reading filter argument from main Lua VM stack", @src());
         var input = jl.jsonFromLua(vm, INPUT) catch |err| switch (err) {
-            error.UnsupportedLuaType => log.err(error.ClientJsonQueryInputUnsupportedLuaType, "Occured when reading and converting to Json the input argument from main Lua VM stack", @src()),
-            error.UnsupportedLuaKeyType => log.err(error.ClientJsonQueryInputUnsupportedLuaKeyType, "Occured when reading and converting to Json the input argument from main Lua VM stack", @src()),
+            error.UnsupportedLuaType => log.lua.err(vm, error.ClientJsonQueryInputUnsupportedLuaType, "Occured when reading and converting to Json the input argument from main Lua VM stack", @src()),
+            error.UnsupportedLuaKeyType => log.lua.err(vm, error.ClientJsonQueryInputUnsupportedLuaKeyType, "Occured when reading and converting to Json the input argument from main Lua VM stack", @src()),
             else => log.fatal(err, "Occured when reading and converting to Json the input argument from main Lua VM stack", @src()),
         };
         defer jl.free(gpa, &input);
         const output = client.jsonQuery(filter, &input) catch |err| switch (err) {
-            error.IncorrectJqFilter => log.err(err, "The provided jq filter is incorrect", @src()),
-            error.JqHalted, error.JqInvalidMsg => log.err(err, "A jq error occured", @src()),
+            error.IncorrectJqFilter => log.lua.err(vm, err, "The provided jq filter is incorrect", @src()),
+            error.JqHalted, error.JqInvalidMsg => log.lua.err(vm, err, "A jq error occured", @src()),
             error.UnexpectedInputJsonKind => unreachable,
             else => log.fatal(err, "Occured when trying to produce a JSON query", @src()),
         };
@@ -376,11 +406,14 @@ const Script = struct {
         _ = self;
         const CHILD_ID = 1;
         const PARENT_ID = 2;
-        if (vm.typeOf(CHILD_ID) != .string) log.err(error.TaskDependsOnChildIdExpectedString, "Child argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(CHILD_ID) });
+        if (vm.typeOf(CHILD_ID) != .string) log.lua.err(vm, error.TaskDependsOnChildIdExpectedString, "Child argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(CHILD_ID) });
         const child_id = vm.toString(CHILD_ID) catch |err| log.fatal(err, "Occured when reading child argument from main Lua VM stack", @src());
-        if (vm.typeOf(PARENT_ID) != .string) log.err(error.TaskDependsOnParentIdExpectedString, "Parent argument should be a string from main Lua VM stack", .{ .id = child_id, .lua_type = vm.typeOf(PARENT_ID) });
+        if (vm.typeOf(PARENT_ID) != .string) log.lua.err(vm, error.TaskDependsOnParentIdExpectedString, "Parent argument should be a string from main Lua VM stack", .{ .id = child_id, .lua_type = vm.typeOf(PARENT_ID) });
         const parent_id = vm.toString(PARENT_ID) catch |err| log.fatal(err, "Occured when reading parent argument from main Lua VM stack", .{ .id = child_id });
-        scheduler.taskDependsOn(child_id, parent_id);
+        scheduler.taskDependsOn(child_id, parent_id) catch |err| switch (err) {
+            error.UndefinedChildTaskId => log.lua.err(vm, err, "Undefined child task id", .{ .task = child_id }),
+            error.UndefinedParentTaskId => log.lua.err(vm, err, "Undefined parent task id", .{ .task = parent_id }),
+        };
         return 0;
     }
 
@@ -392,21 +425,27 @@ const Script = struct {
         const METHOD = 4;
         const PARAMETERS = 5;
         const gpa = vm.allocator();
-        if (vm.typeOf(TASK_ID) != .string) log.err(error.NewDockerTaskTaskIdExpectedString, "Task id argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(TASK_ID) });
+        var buf: [64]u8 = undefined;
+        if (vm.typeOf(TASK_ID) != .string) log.lua.err(vm, error.NewDockerTaskTaskIdExpectedString, "Task id argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(TASK_ID) });
         const task_id = vm.toString(TASK_ID) catch |err| log.fatal(err, "Occured when reading task id argument from main Lua VM stack", @src());
-        if (vm.typeOf(API_VERSION) != .string) log.err(error.NewDockerTaskApiVersionExpectedString, "Docker API version argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(API_VERSION) });
-        if (vm.typeOf(ENDPOINT) != .string) log.err(error.NewDockerTaskEndpointExpectedString, "Docker endpoint argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(ENDPOINT) });
-        if (vm.typeOf(METHOD) != .string) log.err(error.NewDockerTaskHttpMethodExpectedString, "HTTP method argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(METHOD) });
+        if (vm.typeOf(API_VERSION) != .string) log.lua.err(vm, error.NewDockerTaskApiVersionExpectedString, "Docker API version argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(API_VERSION) });
+        if (vm.typeOf(ENDPOINT) != .string) log.lua.err(vm, error.NewDockerTaskEndpointExpectedString, "Docker endpoint argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(ENDPOINT) });
+        if (vm.typeOf(METHOD) != .string) log.lua.err(vm, error.NewDockerTaskHttpMethodExpectedString, "HTTP method argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(METHOD) });
         const api_version = vm.toString(API_VERSION) catch |err| log.fatal(err, "Occured when reading Docker API version argument from main Lua VM stack", .{ .task = task_id });
+        // TODO: remove matching error from docker.zig
+        if (!std.mem.startsWith(u8, api_version, "v")) log.lua.err(vm, error.NewDockerTaskUnknownDockerApiVersion, "Docker API version argument must start with 'v'", .{ .task = task_id, .version = api_version });
+        const sem_version_str = std.fmt.bufPrint(&buf, "{s}.0", .{api_version[1..]}) catch |err| log.fatal(err, "Occured when allocating for Docker API version check", .{ .task = task_id, .version = api_version });
+        _ = std.SemanticVersion.parse(sem_version_str) catch log.lua.err(vm, error.NewDockerTaskUnknownDockerApiVersion, "Docker API version argument is not a valid version", .{ .task = task_id, .version = api_version });
         const endpoint = vm.toString(ENDPOINT) catch |err| log.fatal(err, "Occured when reading Docker endpoint argument from main Lua VM stack", .{ .task = task_id });
         const method = vm.toString(METHOD) catch |err| log.fatal(err, "Occured when reading HTTP method argument from main Lua VM stack", .{ .task = task_id });
+        // TODO: remove matching error from docker.zig
+        if (std.meta.stringToEnum(std.http.Method, method) == null) log.lua.err(vm, error.NewDockerTaskUnknownHttpMethod, "HTTP method argument is not a known HTTP method", .{ .task = task_id, .method = method });
         var parameters = jl.jsonFromLua(vm, PARAMETERS) catch |err| switch (err) {
-            error.UnsupportedLuaType => log.err(error.NewDockerTaskParametersUnsupportedLuaType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{ .task = task_id }),
-            error.UnsupportedLuaKeyType => log.err(error.NewDockerTaskParametersUnsupportedLuaKeyType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{ .task = task_id }),
+            error.UnsupportedLuaType => log.lua.err(vm, error.NewDockerTaskParametersUnsupportedLuaType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{ .task = task_id }),
+            error.UnsupportedLuaKeyType => log.lua.err(vm, error.NewDockerTaskParametersUnsupportedLuaKeyType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{ .task = task_id }),
             else => log.fatal(err, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{ .task = task_id }),
         };
-        defer jl.free(gpa, &parameters);
-        if (std.meta.activeTag(parameters) != .object) log.err(error.NewDockerTaskParametersUnexpectedJsonKind, "Parameters argument must be an object json kind", .{ .json_kind = std.meta.activeTag(parameters), .task = task_id });
+        if (std.meta.activeTag(parameters) != .object) log.lua.err(vm, error.NewDockerTaskParametersUnexpectedJsonKind, "Parameters argument must be an object json kind", .{ .json_kind = std.meta.activeTag(parameters), .task = task_id });
         const source = gpa.printSentinel("{f}", .{std.json.fmt(.{
             .docker = .{
                 .version = api_version,
@@ -415,10 +454,13 @@ const Script = struct {
                 .parameters = parameters,
             },
         }, .{})}, 0) catch |err| log.fatal(err, "Occured when allocating for string", .{ .task = task_id });
-        defer gpa.free(source);
         const parsed = c.jv_parse(source);
+        gpa.free(source);
+        jl.free(gpa, &parameters);
         if (c.jv_get_kind(parsed) != c.JV_KIND_OBJECT) log.fatal(error.NewDockerTaskUnexpectedJsonKind, "Expecting an object json kind after jv parsing", .{ .task = task_id, .kind = std.mem.span(c.jv_kind_name(c.jv_get_kind(parsed))) });
-        scheduler.newRequestTask(task_id, parsed);
+        scheduler.newRequestTask(task_id, parsed) catch |err| switch (err) {
+            error.DuplicatedTaskId => log.lua.err(vm, err, "Duplicated task id", .{ .task = task_id }),
+        };
         return 0;
     }
 
@@ -430,21 +472,25 @@ const Script = struct {
         const TAG = 4;
         const PARAMETERS = 5;
         const gpa = vm.allocator();
-        if (vm.typeOf(TASK_ID) != .string) log.err(error.NewDockerBuildTaskTaskIdExpectedString, "Task id argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(TASK_ID) });
+        var buf: [64]u8 = undefined;
+        if (vm.typeOf(TASK_ID) != .string) log.lua.err(vm, error.NewDockerBuildTaskTaskIdExpectedString, "Task id argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(TASK_ID) });
         const task_id = vm.toString(TASK_ID) catch |err| log.fatal(err, "Occured when reading task id argument from main Lua VM stack", @src());
-        if (vm.typeOf(API_VERSION) != .string) log.err(error.NewDockerBuildTaskApiVersionExpectedString, "Docker API version argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(API_VERSION) });
-        if (vm.typeOf(CONTEXT) != .string) log.err(error.NewDockerBuildTaskContextExpectedString, "Context argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(CONTEXT) });
-        if (vm.typeOf(TAG) != .string) log.err(error.NewDockerBuildTaskTagExpectedString, "Tag argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(TAG) });
+        if (vm.typeOf(API_VERSION) != .string) log.lua.err(vm, error.NewDockerBuildTaskApiVersionExpectedString, "Docker API version argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(API_VERSION) });
+        if (vm.typeOf(CONTEXT) != .string) log.lua.err(vm, error.NewDockerBuildTaskContextExpectedString, "Context argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(CONTEXT) });
+        if (vm.typeOf(TAG) != .string) log.lua.err(vm, error.NewDockerBuildTaskTagExpectedString, "Tag argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(TAG) });
         const api_version = vm.toString(API_VERSION) catch |err| log.fatal(err, "Occured when reading Docker API version argument from main Lua VM stack", .{ .task = task_id });
+        // TODO: remove matching error from docker.zig
+        if (!std.mem.startsWith(u8, api_version, "v")) log.lua.err(vm, error.NewDockerBuildTaskUnknownDockerApiVersion, "Docker API version argument must start with 'v'", .{ .task = task_id, .version = api_version });
+        const sem_version_str = std.fmt.bufPrint(&buf, "{s}.0", .{api_version[1..]}) catch |err| log.fatal(err, "Occured when allocating for Docker API version check", .{ .task = task_id, .version = api_version });
+        _ = std.SemanticVersion.parse(sem_version_str) catch log.lua.err(vm, error.NewDockerBuildTaskUnknownDockerApiVersion, "Docker API version argument is not a valid version", .{ .task = task_id, .version = api_version });
         const ctx = vm.toString(CONTEXT) catch |err| log.fatal(err, "Occured when reading context argument from main Lua VM stack", .{ .task = task_id });
         const t = vm.toString(TAG) catch |err| log.fatal(err, "Occured when reading tag argument from main Lua VM stack", .{ .task = task_id });
         var parameters = jl.jsonFromLua(vm, PARAMETERS) catch |err| switch (err) {
-            error.UnsupportedLuaType => log.err(error.NewDockerBuildTaskParametersUnsupportedLuaType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{ .task = task_id }),
-            error.UnsupportedLuaKeyType => log.err(error.NewDockerBuildTaskParametersUnsupportedLuaKeyType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{ .task = task_id }),
+            error.UnsupportedLuaType => log.lua.err(vm, error.NewDockerBuildTaskParametersUnsupportedLuaType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{ .task = task_id }),
+            error.UnsupportedLuaKeyType => log.lua.err(vm, error.NewDockerBuildTaskParametersUnsupportedLuaKeyType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{ .task = task_id }),
             else => log.fatal(err, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{ .task = task_id }),
         };
-        defer jl.free(gpa, &parameters);
-        if (std.meta.activeTag(parameters) != .object) log.err(error.NewDockerBuildTaskParametersUnexpectedJsonKind, "Parameters argument must be an object json kind", .{ .json_kind = std.meta.activeTag(parameters), .task = task_id });
+        if (std.meta.activeTag(parameters) != .object) log.lua.err(vm, error.NewDockerBuildTaskParametersUnexpectedJsonKind, "Parameters argument must be an object json kind", .{ .json_kind = std.meta.activeTag(parameters), .task = task_id });
         const source = gpa.printSentinel("{f}", .{std.json.fmt(.{
             .docker_build = .{
                 .version = api_version,
@@ -453,10 +499,13 @@ const Script = struct {
                 .parameters = parameters,
             },
         }, .{})}, 0) catch |err| log.fatal(err, "Occured when allocating for string", .{ .task = task_id });
-        defer gpa.free(source);
         const parsed = c.jv_parse(source);
+        gpa.free(source);
+        jl.free(gpa, &parameters);
         if (c.jv_get_kind(parsed) != c.JV_KIND_OBJECT) log.fatal(error.NewDockerBuildTaskUnexpectedJsonKind, "Expecting an object json kind after jv parsing", .{ .task = task_id, .kind = std.mem.span(c.jv_kind_name(c.jv_get_kind(parsed))) });
-        scheduler.newRequestTask(task_id, parsed);
+        scheduler.newRequestTask(task_id, parsed) catch |err| switch (err) {
+            error.DuplicatedTaskId => log.lua.err(vm, err, "Duplicated task id", .{ .task = task_id }),
+        };
         return 0;
     }
 
@@ -464,9 +513,9 @@ const Script = struct {
         const TASK_ID = 1;
         const LUA_FUNCTION = 2;
         const BUILD_DATA = 3;
-        if (vm.typeOf(TASK_ID) != .string) log.err(error.NewCustomTaskTaskIdExpectedString, "Task id argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(TASK_ID) });
+        if (vm.typeOf(TASK_ID) != .string) log.lua.err(vm, error.NewCustomTaskTaskIdExpectedString, "Task id argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(TASK_ID) });
         const task_id = vm.toString(TASK_ID) catch |err| log.fatal(err, "Occured when reading task id argument from main Lua VM stack", @src());
-        if (vm.typeOf(LUA_FUNCTION) != .function) log.err(error.NewCustomTaskFunctionExpectedFunction, "Second argument should be a function from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(LUA_FUNCTION) });
+        if (vm.typeOf(LUA_FUNCTION) != .function) log.lua.err(vm, error.NewCustomTaskFunctionExpectedFunction, "Second argument should be a function from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(LUA_FUNCTION) });
 
         vm.pushValue(LUA_FUNCTION);
         const func_ref = vm.ref(zlua.registry_index);
@@ -479,7 +528,9 @@ const Script = struct {
             self.refs.append(self.gpa, build_data_ref) catch |err| log.fatal(err, "Occured when appending Lua ref into array list", .{ .task = task_id });
         }
 
-        scheduler.newCustomTask(task_id, vm.newThread(), func_ref, build_data_ref);
+        scheduler.newCustomTask(task_id, vm.newThread(), func_ref, build_data_ref) catch |err| switch (err) {
+            error.DuplicatedTaskId => log.lua.err(vm, error.DuplicatedTaskId, "Duplicated task id", .{ .task = task_id }),
+        };
         return 0;
     }
 
@@ -487,19 +538,21 @@ const Script = struct {
         _ = self;
         const TASK_ID = 1;
         const FILTER = 2;
-        if (vm.typeOf(TASK_ID) != .string) log.err(error.NewJsonQueryTaskTaskIdExpectedString, "Task id argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(TASK_ID) });
+        if (vm.typeOf(TASK_ID) != .string) log.lua.err(vm, error.NewJsonQueryTaskTaskIdExpectedString, "Task id argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(TASK_ID) });
         const task_id = vm.toString(TASK_ID) catch |err| log.fatal(err, "Occured when reading task id argument from main Lua VM stack", @src());
-        if (vm.typeOf(FILTER) != .string) log.err(error.NewJsonQueryTaskFilterExpectedString, "Filter argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(FILTER) });
+        if (vm.typeOf(FILTER) != .string) log.lua.err(vm, error.NewJsonQueryTaskFilterExpectedString, "Filter argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(FILTER) });
         const filter = vm.toString(FILTER) catch |err| log.fatal(err, "Occured when reading filter argument from main Lua VM stack", .{ .task = task_id });
-        scheduler.newJSONQueryTask(task_id, filter);
+        scheduler.newJSONQueryTask(task_id, filter) catch |err| switch (err) {
+            error.DuplicatedTaskId => log.lua.err(vm, error.DuplicatedTaskId, "Duplicated task id", .{ .task = task_id }),
+        };
         return 0;
     }
 
     pub fn newMutex(self: *@This(), vm: *zlua.Lua) i32 {
         const MUTEX_ID = 1;
-        if (vm.typeOf(MUTEX_ID) != .string) log.err(error.NewMutexMutexIdExpectedString, "Mutex id argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(MUTEX_ID) });
+        if (vm.typeOf(MUTEX_ID) != .string) log.lua.err(vm, error.NewMutexMutexIdExpectedString, "Mutex id argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(MUTEX_ID) });
         const mutex_id = vm.toString(MUTEX_ID) catch |err| log.fatal(err, "Occured when reading mutex id argument from main Lua VM stack", @src());
-        if (self.mutexes.contains(mutex_id)) log.err(error.NewMutexMutexIdAlreadyExists, "This mutex ID already exists", .{ .mutex = mutex_id });
+        if (self.mutexes.contains(mutex_id)) log.lua.err(vm, error.NewMutexMutexIdAlreadyExists, "This mutex ID already exists", .{ .mutex = mutex_id });
         const duped = self.gpa.dupe(u8, mutex_id) catch |err| log.fatal(err, "Occured when duping the mutex id", .{ .mutex = mutex_id });
         self.mutexes.put(duped, .init) catch |err| log.fatal(err, "Occured when adding the mutex", .{ .mutex = mutex_id });
         return 0;
@@ -507,19 +560,36 @@ const Script = struct {
 
     pub fn lockMutex(self: *@This(), vm: *zlua.Lua) i32 {
         const MUTEX_ID = 1;
-        if (vm.typeOf(MUTEX_ID) != .string) log.err(error.LockMutexMutexIdExpectedString, "Mutex id argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(MUTEX_ID) });
+        if (vm.typeOf(MUTEX_ID) != .string) log.lua.err(vm, error.LockMutexMutexIdExpectedString, "Mutex id argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(MUTEX_ID) });
         const mutex_id = vm.toString(MUTEX_ID) catch |err| log.fatal(err, "Occured when reading mutex id argument from main Lua VM stack", @src());
-        const mutex = self.mutexes.getPtr(mutex_id) orelse log.err(error.LockMutexMutexIdUnknown, "Unknown mutex id", .{ .mutex = mutex_id });
+        const mutex = self.mutexes.getPtr(mutex_id) orelse log.lua.err(vm, error.LockMutexMutexIdUnknown, "Unknown mutex id", .{ .mutex = mutex_id });
         mutex.lock(self.io) catch |err| log.fatal(err, "Occured when trying to lock a mutex", .{ .mutex = mutex_id });
         return 0;
     }
 
     pub fn unlockMutex(self: *@This(), vm: *zlua.Lua) i32 {
         const MUTEX_ID = 1;
-        if (vm.typeOf(MUTEX_ID) != .string) log.err(error.UnlockMutexMutexIdExpectedString, "Mutex id argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(MUTEX_ID) });
+        if (vm.typeOf(MUTEX_ID) != .string) log.lua.err(vm, error.UnlockMutexMutexIdExpectedString, "Mutex id argument should be a string from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(MUTEX_ID) });
         const mutex_id = vm.toString(MUTEX_ID) catch |err| log.fatal(err, "Occured when reading mutex id argument from main Lua VM stack", @src());
-        const mutex = self.mutexes.getPtr(mutex_id) orelse log.err(error.UnlockMutexMutexIdUnknown, "Unknown mutex id", .{ .mutex = mutex_id });
+        const mutex = self.mutexes.getPtr(mutex_id) orelse log.lua.err(vm, error.UnlockMutexMutexIdUnknown, "Unknown mutex id", .{ .mutex = mutex_id });
         mutex.unlock(self.io);
         return 0;
+    }
+
+    pub fn errId(self: @This(), vm: *zlua.Lua) i32 {
+        _ = self;
+        const ERROR = 1;
+        const isErr = blk: {
+            vm.getMetatable(ERROR) catch break :blk false;
+            _ = vm.getGlobal("err");
+            const ok = vm.typeOf(-1) == .table and vm.equalRaw(-1, -2);
+            vm.pop(2);
+            break :blk ok;
+        };
+        if (!isErr) log.lua.err(vm, error.FfiErrorIndexErrorExpectedError, "Error argument should be an Error object from main Lua VM stack", .{ .src = @src(), .lua_type = vm.typeOf(ERROR) });
+        const err = vm.toUserdata(log.LuaError, ERROR) catch |err| log.fatal(err, "Occured when getting CData userdata", .{});
+
+        _ = vm.pushString(@errorName(err.id));
+        return 1;
     }
 };
