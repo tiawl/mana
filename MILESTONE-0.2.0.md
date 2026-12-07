@@ -1,0 +1,5 @@
+- containerd, libpod api ?
+- close possible remaining gaps into the luajit compatibility layer ?
+- check for unsupported features into DOC.md
+- Private linker namespace (dlmopen for linux with glibc >= 2.3.4) ?
+- other targets than Linux ?
