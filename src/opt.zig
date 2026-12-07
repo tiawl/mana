@@ -1,3 +1,10 @@
+//! Command-line option parser for the mana binary.
+//!
+//! Recognises the short and long flags defined by the `Options` enum,
+//! populates an arena-allocated structure, and prints help / version text
+//! when requested.  The resulting options are consumed by the entry point
+//! to select the rule and pass arguments into the build context.
+
 const std = @import("std");
 const build = @import("build");
 const log = @import("log");
@@ -48,8 +55,7 @@ const OptionsWith1Param = enum(noreturn) {
     const tags = enumConcatenatedBackingInt(@This());
 
     fn is(str: []const u8) bool {
-        _ = std.meta.stringToEnum(@This(), str) orelse return false;
-        return true;
+        return std.meta.stringToEnum(@This(), str) != null;
     }
 };
 
@@ -192,7 +198,7 @@ pub const OptionsParser = struct {
     help: bool,
     version: bool,
     rule: [:0]const u8,
-    rule_catched: bool,
+    rule_caught: bool,
     args: std.ArrayList([]const u8),
 
     pub fn init(arena_instance: *std.heap.ArenaAllocator, gpa: std.mem.Allocator) @This() {
@@ -202,7 +208,7 @@ pub const OptionsParser = struct {
             .help = false,
             .version = false,
             .rule = "",
-            .rule_catched = false,
+            .rule_caught = false,
             .args = .empty,
         };
     }
@@ -245,9 +251,9 @@ pub const OptionsParser = struct {
 
             if (self.help or self.version) continue;
 
-            if (!self.rule_catched) {
+            if (!self.rule_caught) {
                 self.rule = self.gpa.dupeSentinel(u8, arg, 0) catch |err| log.fatal(err, "Occured when duping rule name", .{ .arg = arg });
-                self.rule_catched = true;
+                self.rule_caught = true;
                 continue;
             }
             self.args.append(self.gpa, self.gpa.dupe(u8, arg) catch |err| log.fatal(err, "Occured when duping rule argument", .{ .arg = arg })) catch |err| log.fatal(err, "Occured when appending rule argument", .{ .arg = arg, .args_len = self.args.items.len });

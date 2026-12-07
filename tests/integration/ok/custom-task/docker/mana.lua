@@ -1,5 +1,5 @@
 function run:hello(outputs, build_data)
-    print(docker("v1.56", "/version", "GET", JSON_EMPTY_OBJECT)[1]["Platform"]["Name"])
+    print(dockerRest("v1.56", "/version", "GET", JSON_EMPTY_OBJECT)[1].Platform.Name)
     return {
         hello = "world"
     }

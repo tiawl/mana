@@ -1,0 +1,3 @@
+- containerd, libpod api ?
+- close possible remaining gaps into the luajit compatibility layer ?
+- check for unsupported features into DOC.md

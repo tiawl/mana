@@ -1,5 +1,5 @@
 function run:hello(outputs, build_data, dummy, dummy2)
-    io.stderr:write(outputs["get_docker_version"][1]["Platform"]["Name"].."\n")
+    io.stderr:write(outputs.get_docker_version[1].Platform.Name .. "\n")
     io.stderr:write("Hello world !\n")
     io.stderr:write(build_data.sent.."\n")
     return {
@@ -9,7 +9,7 @@ end
 
 function build:hello()
     local build_data = { sent = "to run context" }
-    newDockerTask("get_docker_version", "v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
+    newDockerRestTask("get_docker_version", "v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
     newCustomTask("hello_world", run.hello, build_data)
     taskDependsOn("hello_world", "get_docker_version")
 end

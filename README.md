@@ -1,11 +1,12 @@
 # mana
 
-A Docker Engine scheduler you can drive with Lua
+A Docker Engine scheduler written for Teal wizards
 
 ## Main principles
 
 * Asynchronicity
 * User control
+* Linux-only tool ?
 * ...
 
 ## Status and Roadmap

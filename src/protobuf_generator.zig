@@ -1,3 +1,10 @@
+//! Build-time helper that generates Zig bindings from the vendored
+//! BuildKit / protobuf definitions.
+//!
+//! Invoked by the build system; not part of the runtime binary.  Walks the
+//! supplied proto tree, emits the corresponding Zig modules, and places
+//! them where `docker.zig` can import them.
+
 const std = @import("std");
 const builtin = @import("builtin");
 
