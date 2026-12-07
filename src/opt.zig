@@ -1,3 +1,10 @@
+//! Command-line option parser for the mana binary.
+//!
+//! Recognises the short and long flags defined by the `Options` enum,
+//! populates an arena-allocated structure, and prints help / version text
+//! when requested.  The resulting options are consumed by the entry point
+//! to select the rule and pass arguments into the build context.
+
 const std = @import("std");
 const build = @import("build");
 const log = @import("log");
@@ -48,8 +55,7 @@ const OptionsWith1Param = enum(noreturn) {
     const tags = enumConcatenatedBackingInt(@This());
 
     fn is(str: []const u8) bool {
-        _ = std.meta.stringToEnum(@This(), str) orelse return false;
-        return true;
+        return std.meta.stringToEnum(@This(), str) != null;
     }
 };
 

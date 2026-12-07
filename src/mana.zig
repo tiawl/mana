@@ -1,3 +1,9 @@
+//! Entry point for the mana binary.
+//!
+//! Parses command-line options, initialises allocators and the threaded I/O
+//! runtime, then drives the dual-context (build / run) Lua scripting layer
+//! that builds and executes the Docker task graph.
+
 const std = @import("std");
 const builtin = @import("builtin");
 const script = @import("script");

@@ -6,7 +6,7 @@ function run:hello()
 end
 
 function build:hello()
-    newDockerTask("get_docker_version", "v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
+    newDockerRestTask("get_docker_version", "v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
     newCustomTask("hello_world", run.hello, nil)
     taskDependsOn("hello_world", "get_docker_version")
 end
