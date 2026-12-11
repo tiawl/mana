@@ -21,8 +21,8 @@ const user_config = struct {
 
 var singleton: Script = undefined;
 
-pub fn init(arena_instance: *std.heap.ArenaAllocator, gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ) void {
-    singleton.init(arena_instance, gpa, io, environ);
+pub fn init(arena_instance: *std.heap.ArenaAllocator, gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ, pool_size: usize) void {
+    singleton.init(arena_instance, gpa, io, environ, pool_size);
 }
 
 pub fn deinit() void {
@@ -140,16 +140,24 @@ fn validateDockerApiVersion(api_version: []const u8) enum { ok, missing_v_prefix
 
 // Owns the main Lua VM, registry references, and named mutexes used to
 // serialise access to Lua globals across concurrent custom tasks.
+//
+// Named mutexes use a dense layout: a StringHashMap maps each name to a
+// stable u32 index, while the actual `std.Io.Mutex` values live in a
+// contiguous ArrayList.  This keeps lock/unlock traffic on tightly packed
+// slots (better cache behaviour when many mutexes exist) and shrinks the
+// hash-map value from a full Mutex to a u32.  Mutexes are only created in
+// the build context and never removed, so indices stay stable for the run.
 const Script = struct {
     arena: *std.heap.ArenaAllocator,
     gpa: std.mem.Allocator,
     io: std.Io,
     vm: *zlua.Lua,
     refs: std.ArrayList(i32),
-    mutexes: std.StringHashMap(std.Io.Mutex),
+    mutex_names: std.StringHashMap(u32),
+    mutex_slots: std.ArrayList(std.Io.Mutex),
 
-    pub fn init(self: *@This(), arena_instance: *std.heap.ArenaAllocator, gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ) void {
-        scheduler.init(arena_instance, gpa, io, environ);
+    pub fn init(self: *@This(), arena_instance: *std.heap.ArenaAllocator, gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ, pool_size: usize) void {
+        scheduler.init(arena_instance, gpa, io, environ, pool_size);
         lua.ffi.init(arena_instance, gpa, io, environ);
         self.arena = arena_instance;
         self.gpa = gpa;
@@ -157,19 +165,26 @@ const Script = struct {
         self.vm = zlua.Lua.init(gpa) catch |err| log.fatal(err, "Occured when initializing main Lua VM", .{});
         self.vm.openLibs();
         self.refs = .empty;
-        self.mutexes = .init(self.gpa);
+        self.mutex_names = .init(self.gpa);
+        self.mutex_slots = .empty;
+        // Pool size matches the Io async limit used in main
+        // so concurrent custom tasks can each hold a coroutine without
+        // unbounded growth.  Must run after openLibs so threads inherit libs.
+        scheduler.initLuaPool(self.vm, pool_size);
     }
 
     pub fn deinit(self: *@This()) void {
         if (user_config_script.len > 0) self.gpa.free(user_config_script);
         for (0..self.refs.items.len) |i| self.vm.unref(zlua.registry_index, self.refs.items[i]);
         self.refs.deinit(self.gpa);
-        var it = self.mutexes.keyIterator();
+        var it = self.mutex_names.keyIterator();
         while (it.next()) |key| self.gpa.free(key.*);
-        self.mutexes.deinit();
+        self.mutex_names.deinit();
+        self.mutex_slots.deinit(self.gpa);
+        // Unref pooled threads while the main VM is still alive, then close VM.
+        scheduler.deinit();
         self.vm.deinit();
         lua.ffi.deinit();
-        scheduler.deinit();
     }
 
     var user_config_script: [:0]const u8 = "";
@@ -499,12 +514,11 @@ const Script = struct {
         var req_body: std.json.Value = .{ .object = .empty };
         req_body.object.put(gpa, gpa.dupe(u8, "docker_rest") catch |err| log.fatal(err, "Occured when duping docker_rest key for the request body", .{ .task = task_id }), docker_rest_body) catch |err| log.fatal(err, "Occured when putting docker rest body into the docker rest request body", .{ .task = task_id });
         // Transfer ownership into a refcounted document; the task holds the retain.
+        // On DuplicatedTaskId, addTask already deinits the task (which releases
+        // input_ref) — do not release again here.
         const input_ref = json.Ref.init(gpa, req_body) catch |err| log.fatal(err, "Occured when wrapping docker rest request body in a refcounted document", .{ .task = task_id });
         scheduler.newRequestTask(task_id, input_ref) catch |err| switch (err) {
-            error.DuplicatedTaskId => {
-                input_ref.release();
-                log.lua.err(vm, err, "Duplicated task id", .{ .task = task_id });
-            },
+            error.DuplicatedTaskId => log.lua.err(vm, err, "Duplicated task id", .{ .task = task_id }),
         };
         return 0;
     }
@@ -548,19 +562,18 @@ const Script = struct {
         var req_body: std.json.Value = .{ .object = .empty };
         req_body.object.put(gpa, gpa.dupe(u8, "docker_buildkit") catch |err| log.fatal(err, "Occured when duping docker_buildkit key for the request body", .{ .task = task_id }), docker_buildkit_body) catch |err| log.fatal(err, "Occured when putting docker buildkit body into the docker buildkit request body", .{ .task = task_id });
         // Transfer ownership into a refcounted document; the task holds the retain.
+        // On DuplicatedTaskId, addTask already deinits the task (which releases
+        // input_ref) — do not release again here.
         const input_ref = json.Ref.init(gpa, req_body) catch |err| log.fatal(err, "Occured when wrapping docker buildkit request body in a refcounted document", .{ .task = task_id });
         scheduler.newRequestTask(task_id, input_ref) catch |err| switch (err) {
-            error.DuplicatedTaskId => {
-                input_ref.release();
-                log.lua.err(vm, err, "Duplicated task id", .{ .task = task_id });
-            },
+            error.DuplicatedTaskId => log.lua.err(vm, err, "Duplicated task id", .{ .task = task_id }),
         };
         return 0;
     }
 
     // Build-context only: register a custom Lua task.
     // The function and optional build-data are stored as registry references
-    // so they remain reachable when the task later runs on its own thread.
+    // so they remain reachable when the task later runs on a pooled coroutine.
     pub fn newCustomTask(self: *@This(), vm: *zlua.Lua) i32 {
         const TASK_ID = 1;
         const LUA_FUNCTION = 2;
@@ -580,7 +593,7 @@ const Script = struct {
             self.refs.append(self.gpa, build_data_ref) catch |err| log.fatal(err, "Occured when appending Lua ref into array list", .{ .task = task_id });
         }
 
-        scheduler.newCustomTask(task_id, vm.newThread(), func_ref, build_data_ref) catch |err| switch (err) {
+        scheduler.newCustomTask(task_id, func_ref, build_data_ref) catch |err| switch (err) {
             error.DuplicatedTaskId => log.lua.err(vm, error.DuplicatedTaskId, "Duplicated task id", .{ .task = task_id }),
         };
         return 0;
@@ -588,23 +601,32 @@ const Script = struct {
 
     // Build-context only: create a named mutex that custom tasks can later
     // lock/unlock in the run context to serialise access to shared Lua globals.
+    // Assigns a stable dense index; the Mutex lives in `mutex_slots`.
     pub fn newMutex(self: *@This(), vm: *zlua.Lua) i32 {
         const MUTEX_ID = 1;
         if (vm.typeOf(MUTEX_ID) != .string) log.lua.err(vm, error.NewMutexMutexIdExpectedString, "Mutex id argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(MUTEX_ID) });
         const mutex_id = vm.toString(MUTEX_ID) catch |err| log.fatal(err, "Occured when reading mutex id argument from main Lua VM stack", .{});
-        if (self.mutexes.contains(mutex_id)) log.lua.err(vm, error.NewMutexMutexIdAlreadyExists, "This mutex ID already exists", .{ .mutex = mutex_id });
+        if (self.mutex_names.contains(mutex_id)) log.lua.err(vm, error.NewMutexMutexIdAlreadyExists, "This mutex ID already exists", .{ .mutex = mutex_id });
         const duped = self.gpa.dupe(u8, mutex_id) catch |err| log.fatal(err, "Occured when duping the mutex id", .{ .mutex = mutex_id });
-        self.mutexes.put(duped, .init) catch |err| log.fatal(err, "Occured when adding the mutex", .{ .mutex = mutex_id });
+        const index: u32 = @intCast(self.mutex_slots.items.len);
+        self.mutex_slots.append(self.gpa, .init) catch |err| log.fatal(err, "Occured when allocating mutex slot", .{ .mutex = mutex_id });
+        self.mutex_names.put(duped, index) catch |err| {
+            // Roll back the slot so names and slots stay in sync.
+            _ = self.mutex_slots.pop();
+            self.gpa.free(duped);
+            log.fatal(err, "Occured when adding the mutex", .{ .mutex = mutex_id });
+        };
         return 0;
     }
 
     // Run-context only: acquire a previously created named mutex.
+    // Lookup is name -> dense index, then lock the packed slot.
     pub fn lockMutex(self: *@This(), vm: *zlua.Lua) i32 {
         const MUTEX_ID = 1;
         if (vm.typeOf(MUTEX_ID) != .string) log.lua.err(vm, error.LockMutexMutexIdExpectedString, "Mutex id argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(MUTEX_ID) });
         const mutex_id = vm.toString(MUTEX_ID) catch |err| log.fatal(err, "Occured when reading mutex id argument from main Lua VM stack", .{});
-        const mutex = self.mutexes.getPtr(mutex_id) orelse log.lua.err(vm, error.LockMutexMutexIdUnknown, "Unknown mutex id", .{ .mutex = mutex_id });
-        mutex.lock(self.io) catch |err| log.fatal(err, "Occured when trying to lock a mutex", .{ .mutex = mutex_id });
+        const index = self.mutex_names.get(mutex_id) orelse log.lua.err(vm, error.LockMutexMutexIdUnknown, "Unknown mutex id", .{ .mutex = mutex_id });
+        self.mutex_slots.items[index].lock(self.io) catch |err| log.fatal(err, "Occured when trying to lock a mutex", .{ .mutex = mutex_id });
         return 0;
     }
 
@@ -613,8 +635,8 @@ const Script = struct {
         const MUTEX_ID = 1;
         if (vm.typeOf(MUTEX_ID) != .string) log.lua.err(vm, error.UnlockMutexMutexIdExpectedString, "Mutex id argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(MUTEX_ID) });
         const mutex_id = vm.toString(MUTEX_ID) catch |err| log.fatal(err, "Occured when reading mutex id argument from main Lua VM stack", .{});
-        const mutex = self.mutexes.getPtr(mutex_id) orelse log.lua.err(vm, error.UnlockMutexMutexIdUnknown, "Unknown mutex id", .{ .mutex = mutex_id });
-        mutex.unlock(self.io);
+        const index = self.mutex_names.get(mutex_id) orelse log.lua.err(vm, error.UnlockMutexMutexIdUnknown, "Unknown mutex id", .{ .mutex = mutex_id });
+        self.mutex_slots.items[index].unlock(self.io);
         return 0;
     }
 

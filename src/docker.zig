@@ -4,6 +4,14 @@
 //! `DOCKER_HOST`).  Supports ordinary REST requests and BuildKit-style
 //! builds that stream a tar context.  All public entry points take or
 //! return JSON values so they can be driven directly from Lua tasks.
+//!
+//! Performance notes:
+//! - A small free-list reuses Plain connections across requests (avoids
+//!   repeated connect + buffer allocation when the daemon keeps the socket).
+//! - Response lines are parsed in-place from a retained writer buffer
+//!   (no per-line toOwnedSlice + free).
+//! - BuildKit context walk opens files relative to the context dir (no
+//!   per-entry path resolveAlloc).
 
 const std = @import("std");
 const build = @import("build");
@@ -22,9 +30,8 @@ fn trim(slice: []const u8) []const u8 {
 //
 // Layout in one contiguous block: [Plain | host bytes | read buf | write buf].
 // This avoids separate allocations for the host string and the socket buffers
-// and makes destroy() a single free of the whole slab.  Used for both Unix
-// and TCP connections; the connection is *not* returned to the client's
-// keep-alive pool (keep_alive = false on every request).
+// and makes destroy() a single free of the whole slab.  Connections may be
+// returned to Inner.idle for reuse when the request completes cleanly.
 const Plain = struct {
     connection: std.http.Client.Connection,
 
@@ -151,8 +158,8 @@ const SendRestError = SendInnerError;
 const SendBuildkitError = SendInnerError || WriteCtxArchiveError || std.Io.Dir.StatFileError || error{ CtxIsNotDir, UnsupportedCompressionMethod };
 pub const SendRequestValueError = SendRestError || SendBuildkitError || error{UnexpectedInputJsonKind};
 
-pub fn init(arena_instance: *std.heap.ArenaAllocator, gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ) void {
-    singleton.init(arena_instance, gpa, io, environ);
+pub fn init(arena_instance: *std.heap.ArenaAllocator, gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ, max_idle_connections: usize) void {
+    singleton.init(arena_instance, gpa, io, environ, max_idle_connections);
 }
 
 pub fn deinit() void {
@@ -176,21 +183,26 @@ pub fn sendRequestValue(input: *std.json.Value) SendRequestValueError!std.json.V
 //
 // Connections are opened concurrently: std.http.Client documents that
 // connection open/acquire is thread-safe, while individual Requests are not.
-// Each sendInner therefore owns a private connection + Request for the
-// duration of the call (no sharing across tasks).  A process-wide mutex is
-// intentionally *not* held across I/O so independent Docker tasks can
-// progress in parallel.
+// Each sendInner owns a private connection + Request for the duration of the
+// call.  After a successful exchange the connection is returned to `idle`
+// (bounded free list) so the next request can skip connect + Plain alloc.
+// A process-wide mutex is not held across I/O so independent Docker tasks
+// progress in parallel; only the idle list is locked briefly.
 const Inner = struct {
     arena: std.mem.Allocator,
     gpa: std.mem.Allocator,
     http_client: std.http.Client,
     host: Host,
     verbose: bool,
+    // Idle Plain connections eligible for reuse.  Guarded by idle_mutex.
+    max_idle_connections: usize,
+    idle: std.ArrayList(*std.http.Client.Connection),
+    idle_mutex: std.Io.Mutex,
 
     // Parse DOCKER_HOST (if set) into self.host.  On any parse / validation
     // failure we log a warning and keep the default Unix socket — the
     // client remains usable rather than aborting startup.
-    fn init(self: *@This(), arena_instance: *std.heap.ArenaAllocator, gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ) void {
+    fn init(self: *@This(), arena_instance: *std.heap.ArenaAllocator, gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ, max_idle_connections: usize) void {
         self.arena = arena_instance.allocator();
         self.gpa = gpa;
         self.http_client = .{
@@ -199,6 +211,9 @@ const Inner = struct {
         };
         self.host = .default;
         self.verbose = environ.containsConstant("VERBOSE");
+        self.max_idle_connections = max_idle_connections;
+        self.idle = .empty;
+        self.idle_mutex = .init;
 
         if (environ.getAlloc(self.gpa, "DOCKER_HOST")) |*docker_host| {
             defer self.gpa.free(docker_host.*);
@@ -261,13 +276,22 @@ const Inner = struct {
         } else |_| {}
     }
 
-    // Close every connection still held by the HTTP client's pools and free
-    // the owned Host name.  Plain-allocated connections (our usual path) are
-    // destroyed via Plain.destroy; any std-managed ones use Connection.destroy.
+    // Close every idle + pool-held connection and free the owned Host name.
+    // Plain-allocated connections are destroyed via Plain.destroy; any
+    // std-managed ones use Connection.destroy.
     fn deinit(self: *@This()) void {
         self.host.deinit();
-        const pool = &self.http_client.connection_pool;
         const io = self.http_client.io;
+
+        // Drain our reuse free-list first.
+        for (self.idle.items) |conn| {
+            conn.stream_reader.stream.close(io);
+            const plain: *Plain = @alignCast(@fieldParentPtr("connection", conn));
+            plain.destroy();
+        }
+        self.idle.deinit(self.gpa);
+
+        const pool = &self.http_client.connection_pool;
         while (pool.used.popFirst()) |node| {
             const conn: *std.http.Client.Connection = @alignCast(@fieldParentPtr("pool_node", node));
             conn.stream_reader.stream.close(io);
@@ -302,12 +326,61 @@ const Inner = struct {
         return &pc.connection;
     }
 
-    // Open a fresh stream according to the resolved Host scheme.
+    // Prefer a reused idle connection; otherwise open a fresh stream.
     fn connect(self: *@This()) ConnectError!*std.http.Client.Connection {
+        self.idle_mutex.lock(self.http_client.io) catch {};
+        if (self.idle.items.len > 0) {
+            const conn = self.idle.pop().?;
+            self.idle_mutex.unlock(self.http_client.io);
+            // Reset connection flags for a new request on the same stream.
+            conn.closing = false;
+            return conn;
+        }
+        self.idle_mutex.unlock(self.http_client.io);
+
         return switch (self.host.scheme) {
             .unix => try self.connectUnix(),
             .tcp => try self.connectTcp(),
         };
+    }
+
+    // Return a healthy connection to the idle list, or destroy it.
+    // `reusable` is false on request errors / when the peer closed.
+    fn releaseConnection(self: *@This(), connection: *std.http.Client.Connection, reusable: bool) void {
+        const io = self.http_client.io;
+
+        // Detach from std.http.Client pool lists if present.
+        const pool = &self.http_client.connection_pool;
+        pool.mutex.lockUncancelable(io);
+        if (connection.pool_node.next != null or connection.pool_node.prev != null) {
+            pool.used.remove(&connection.pool_node);
+        }
+        pool.mutex.unlock(io);
+
+        if (reusable and !connection.closing) {
+            self.idle_mutex.lock(io) catch {
+                connection.stream_reader.stream.close(io);
+                const plain: *Plain = @alignCast(@fieldParentPtr("connection", connection));
+                plain.destroy();
+                return;
+            };
+            if (self.idle.items.len < self.max_idle_connections) {
+                self.idle.append(self.gpa, connection) catch {
+                    self.idle_mutex.unlock(io);
+                    connection.stream_reader.stream.close(io);
+                    const plain: *Plain = @alignCast(@fieldParentPtr("connection", connection));
+                    plain.destroy();
+                    return;
+                };
+                self.idle_mutex.unlock(io);
+                return;
+            }
+            self.idle_mutex.unlock(io);
+        }
+
+        connection.stream_reader.stream.close(io);
+        const plain: *Plain = @alignCast(@fieldParentPtr("connection", connection));
+        plain.destroy();
     }
 
     fn verboseRequest(self: @This(), req: *const std.http.Client.Request) void {
@@ -366,33 +439,23 @@ const Inner = struct {
 
     // Shared HTTP request path used by both REST and BuildKit sends.
     //
-    // Opens a one-shot connection (thread-safe per std.http.Client), builds
+    // Acquires a connection from the idle free-list or opens a new one, builds
     // the URL from version/endpoint/parameters, performs the exchange on a
     // request-local `Request` (not shared across tasks), and feeds each
-    // response chunk through `response.process`.  The connection is always
-    // closed in the defer (no keep-alive).  Concurrent calls from different
-    // scheduler tasks therefore run true parallel Docker I/O.
+    // response chunk through `response.process`.  On success the connection
+    // is returned to the idle list for reuse; on failure it is destroyed.
+    // Concurrent calls from different scheduler tasks run true parallel
+    // Docker I/O.
     //
     // JSON is parsed into a request-local arena so the process arena is not
     // shared across concurrent requests; REST responses are deep-cloned into
     // the gpa-backed output array for stable ownership.
     fn sendInner(self: *@This(), response: *const Response.Interface, req_body: *std.json.Value) SendInnerError!std.json.Value {
         const connection = try self.connect();
-        defer {
-            // Tear down under the pool mutex so concurrent sendInner calls
-            // do not race on the used/free lists (std.http.Client pool ops
-            // are otherwise thread-safe only via their own locked APIs).
-            const pool = &self.http_client.connection_pool;
-            const io = self.http_client.io;
-            pool.mutex.lockUncancelable(io);
-            if (connection.pool_node.next != null or connection.pool_node.prev != null) {
-                pool.used.remove(&connection.pool_node);
-            }
-            pool.mutex.unlock(io);
-            connection.stream_reader.stream.close(io);
-            const plain: *Plain = @alignCast(@fieldParentPtr("connection", connection));
-            plain.destroy();
-        }
+        // Track whether the exchange completed cleanly so the defer can
+        // decide between reuse and destroy.
+        var reusable = false;
+        defer self.releaseConnection(connection, reusable);
 
         var url: std.Io.Writer.Allocating = .init(self.gpa);
         defer url.deinit();
@@ -427,10 +490,12 @@ const Inner = struct {
 
         // Request is local to this call — never shared across tasks
         // (std.http.Client: individual Requests are not thread-safe).
+        // keep_alive=true so the peer is asked not to close; we still own the
+        // socket and may return it to our idle list.
         var req = try self.http_client.request(std.meta.stringToEnum(std.http.Method, req_body.object.getPtr("method").?.string).?, uri, .{
             .connection = connection,
             .headers = response.headers,
-            .keep_alive = false,
+            .keep_alive = true,
         });
         defer {
             req.connection = null;
@@ -473,9 +538,8 @@ const Inner = struct {
         defer req_arena_instance.deinit();
         const req_arena = req_arena_instance.allocator();
 
-        var diag: std.json.Diagnostics = .{};
-        var scanner: std.json.Scanner = undefined;
-
+        // Reuse one writer buffer across lines: parse from written() in place
+        // then clearRetainingCapacity — avoids per-line toOwnedSlice + free.
         while (true) {
             _ = reader.streamDelimiter(&http_response_body.writer, '\n') catch |err| switch (err) {
                 error.ReadFailed => {
@@ -487,21 +551,21 @@ const Inner = struct {
             };
             _ = reader.toss(1);
 
-            const written = try http_response_body.toOwnedSliceSentinel(0);
-            defer self.gpa.free(written);
+            const line = http_response_body.written();
+            if (line.len == 0) {
+                http_response_body.clearRetainingCapacity();
+                continue;
+            }
 
-            if (written.len == 0) continue;
-
-            scanner = .initCompleteInput(self.gpa, written);
-            defer scanner.deinit();
-            scanner.enableDiagnostics(&diag);
-
-            const parsed = try std.json.parseFromTokenSourceLeaky(std.json.Value, req_arena, &scanner, .{ .ignore_unknown_fields = true });
-
+            // Leaky parse into the request arena; line stays valid until we
+            // clear the writer buffer after process returns.
+            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, req_arena, line, .{ .ignore_unknown_fields = true });
             try response.process(&output, &parsed);
             http_response_body.clearRetainingCapacity();
         }
 
+        // Full response consumed without transport error — eligible for reuse.
+        reusable = true;
         return output;
     }
 
@@ -517,7 +581,8 @@ const Inner = struct {
     //
     // Files are streamed via `std.tar.Writer.writeFile` (header size from
     // `File.Reader.getSize` + `sendFileAll`) so peak memory stays O(buffer)
-    // instead of O(largest file).
+    // instead of O(largest file).  Paths are opened relative to the context
+    // directory — no per-entry resolveAlloc.
     fn writeCtxArchive(self: @This(), writer: *std.Io.Writer, ctx: []const u8) WriteCtxArchiveError!void {
         var archive: std.tar.Writer = .{ .underlying_writer = writer };
 
@@ -532,13 +597,12 @@ const Inner = struct {
         var read_buf: [64 * 1024]u8 = undefined;
 
         while (try walker.next(self.http_client.io)) |entry| {
-            const full_path = try std.fs.path.resolveAlloc(self.gpa, &[_][]const u8{ ctx, entry.path });
-            defer self.gpa.free(full_path);
-
             switch (entry.kind) {
                 .directory => try archive.writeDir(entry.path, .{}),
                 .file => {
-                    const file = try cwd.openFile(self.http_client.io, full_path, .{ .mode = .read_only });
+                    // Open relative to the context dir — avoids resolveAlloc
+                    // and a second path walk through cwd for every file.
+                    const file = try dir.openFile(self.http_client.io, entry.path, .{ .mode = .read_only });
                     defer file.close(self.http_client.io);
 
                     var file_reader = file.reader(self.http_client.io, &read_buf);

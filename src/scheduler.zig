@@ -6,6 +6,16 @@
 //! module exposes a thin public API used by the scripting layer to register
 //! tasks and declare dependencies during the build context, then executes
 //! the graph in the run context.
+//!
+//! Performance notes (task model):
+//! - Spawn idempotency uses an atomic CAS on `spawned` (no per-task mutex).
+//! - Cycle detection uses a single colour map instead of two HashMaps.
+//! - Custom-task dependency tables are pre-sized from the child count.
+//! - Task outputs are shared via refcounted `json.Ref` / lazy `View` userdata;
+//!   avoid materialising large trees into Lua unless the script needs them.
+//! - Custom tasks borrow a coroutine from a fixed-size Lua thread pool instead
+//!   of allocating one `newThread()` per task; threads are reset with
+//!   `closeThread` and returned to the free list after each run.
 
 const std = @import("std");
 const zlua = @import("zlua");
@@ -15,12 +25,19 @@ const client = @import("docker");
 
 var singleton: Scheduler = undefined;
 
-pub fn init(arena: *std.heap.ArenaAllocator, gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ) void {
-    singleton.init(arena, gpa, io, environ);
+pub fn init(arena: *std.heap.ArenaAllocator, gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ, pool_size: usize) void {
+    singleton.init(arena, gpa, io, environ, pool_size);
 }
 
 pub fn deinit() void {
     singleton.deinit();
+}
+
+/// Must be called once the main Lua VM exists (after `zlua.Lua.init` + `openLibs`).
+/// Pre-creates `pool_size` coroutines anchored in the registry so custom tasks
+/// can borrow them instead of allocating one thread per task.
+pub fn initLuaPool(main_vm: *zlua.Lua, pool_size: usize) void {
+    singleton.initLuaPool(main_vm, pool_size);
 }
 
 pub fn taskDependsOn(child_id: []const u8, parent_id: []const u8) error{ UndefinedChildTaskId, UndefinedParentTaskId }!void {
@@ -32,8 +49,8 @@ pub fn newRequestTask(id: []const u8, input_ref: *json.Ref) error{DuplicatedTask
     try singleton.newRequestTask(id, input_ref);
 }
 
-pub fn newCustomTask(id: []const u8, thread: *zlua.Lua, func_ref: i32, build_data_ref: i32) error{DuplicatedTaskId}!void {
-    try singleton.newCustomTask(id, thread, func_ref, build_data_ref);
+pub fn newCustomTask(id: []const u8, func_ref: i32, build_data_ref: i32) error{DuplicatedTaskId}!void {
+    try singleton.newCustomTask(id, func_ref, build_data_ref);
 }
 
 pub fn run() void {
@@ -47,19 +64,19 @@ pub fn sendRequestValue(input: *std.json.Value) client.SendRequestValueError!std
     };
 }
 
-// User-defined task that runs an arbitrary Lua function in its own thread.
+// User-defined task that runs an arbitrary Lua function on a pooled coroutine.
 // The function receives a `run` instance and a table of *dependency* task
 // outputs (not every finished task in the graph); its return value becomes
 // this task's JSON output (refcounted).
 //
-// The Lua thread is a coroutine created with `newThread()` on the main VM, so
-// it already shares the opened standard libraries — `openLibs` is not called
+// Coroutines are borrowed from `Scheduler.lua_pool` for the duration of run()
+// and reset with `closeThread` before being returned.  They share the main
+// VM's globals (standard libraries already opened) — `openLibs` is not called
 // again.
 const CustomTask = struct {
     arena: std.mem.Allocator,
     gpa: std.mem.Allocator,
     id: [:0]const u8,
-    thread: *zlua.Lua,
     func_ref: i32,
     build_data_ref: i32,
     // Owning DAG node; `children` are the tasks that must finish before this
@@ -67,10 +84,9 @@ const CustomTask = struct {
     node: *Task,
     output: ?*json.Ref,
 
-    pub fn task(self: *@This(), arena: std.mem.Allocator, gpa: std.mem.Allocator, id: []const u8, thread: *zlua.Lua, func_ref: i32, build_data_ref: i32) std.mem.Allocator.Error!Task {
+    pub fn task(self: *@This(), arena: std.mem.Allocator, gpa: std.mem.Allocator, id: []const u8, func_ref: i32, build_data_ref: i32) std.mem.Allocator.Error!Task {
         self.arena = arena;
         self.gpa = gpa;
-        self.thread = thread;
         self.id = try self.gpa.dupeSentinel(u8, id, 0);
         errdefer self.gpa.free(self.id);
         self.func_ref = func_ref;
@@ -89,40 +105,49 @@ const CustomTask = struct {
     pub fn run(ptr: *anyopaque) void {
         var self: *@This() = @ptrCast(@alignCast(ptr));
 
+        // Borrow a pooled coroutine for this run; always return it.
+        const thread = singleton.lua_pool.acquire();
+        defer singleton.lua_pool.release(thread);
+
         const RETURNED_VALUE = -1;
         const RUN_INSTANCE_NPOS = -2;
 
-        _ = self.thread.getIndexRaw(zlua.registry_index, self.func_ref);
+        _ = thread.getIndexRaw(zlua.registry_index, self.func_ref);
 
-        self.thread.newTable();
-        _ = self.thread.getGlobal("run");
-        self.thread.setMetatable(RUN_INSTANCE_NPOS);
+        thread.newTable();
+        _ = thread.getGlobal("run");
+        thread.setMetatable(RUN_INSTANCE_NPOS);
 
         // Only dependency outputs (DAG children): by the time run() is entered every child has finished (pending == 0).
-        self.thread.newTable();
-        const table = self.thread.getTop();
+        // Shared Ref handles (View userdata) avoid deep-copying each dependency's
+        // JSON tree into Lua tables; scripts index fields lazily via __index.
+        // Pre-size the hash part from the dependency count so Lua does not
+        // rehash while we insert (typical graphs have few deps per task).
+        const dep_count: i32 = @intCast(self.node.children.items.len);
+        thread.createTable(0, dep_count);
+        const table = thread.getTop();
         for (self.node.children.items) |dep| {
-            if (dep.getOutput()) |output| {
-                _ = self.thread.pushString(dep.id);
-                json.push(self.thread, output) catch |err| log.fatal(err, "Occured when converting Json to Lua value", .{ .task = self.id });
-                self.thread.setTable(table);
+            if (dep.getOutputRef()) |output_ref| {
+                _ = thread.pushString(dep.id);
+                json.pushRef(thread, output_ref);
+                thread.setTable(table);
             }
         }
 
         if (self.build_data_ref != zlua.ref_nil) {
-            _ = self.thread.getIndexRaw(zlua.registry_index, self.build_data_ref);
-        } else self.thread.pushNil();
+            _ = thread.getIndexRaw(zlua.registry_index, self.build_data_ref);
+        } else thread.pushNil();
 
         const TOP_OF_STACK = -1;
-        const status, const nresults = self.thread.resumeThread(null, 3) catch |err| {
+        const status, const nresults = thread.resumeThread(null, 3) catch |err| {
             var msg: [:0]const u8 = "Unknown error";
             var lua_err: ?*log.LuaError = null;
-            if (self.thread.getTop() > 0) {
-                if (self.thread.typeOf(TOP_OF_STACK) == .userdata) {
-                    lua_err = self.thread.toUserdata(log.LuaError, TOP_OF_STACK) catch null;
-                } else msg = self.thread.toString(TOP_OF_STACK) catch msg;
+            if (thread.getTop() > 0) {
+                if (thread.typeOf(TOP_OF_STACK) == .userdata) {
+                    lua_err = thread.toUserdata(log.LuaError, TOP_OF_STACK) catch null;
+                } else msg = thread.toString(TOP_OF_STACK) catch msg;
             }
-            self.thread.pop(1);
+            thread.pop(1);
             if (lua_err) |l| l.raise();
             switch (err) {
                 error.LuaRuntime => log.err(error.RunContextLuaResumeThread, "Occured when running custom task", .{ .msg = msg, .task = self.id, .err = @errorName(err) }),
@@ -131,22 +156,24 @@ const CustomTask = struct {
         };
         if (status != .ok) log.fatal(error.RunContextYield, "The thread running the custom task yields", .{ .task = self.id });
 
-        const result: std.json.Value = if (nresults == 0) .null else blk: {
-            const v = json.fromLua(self.thread, RETURNED_VALUE) catch |err| switch (err) {
-                error.UnsupportedLuaType => log.lua.err(self.thread, error.RunContextUnsupportedLuaType, "Occured when reading and converting to Json the returned value from function used by custom stask from Lua thread stack", .{ .task = self.id }),
-                error.UnsupportedLuaKeyType => log.lua.err(self.thread, error.RunContextUnsupportedLuaKeyType, "Occured when reading and converting to Json the returned value from function used by custom stask from Lua thread stack", .{ .task = self.id }),
+        // fromLuaToRef retains a root View (passthrough of a dependency output)
+        // instead of deep-cloning the whole document into a new tree.
+        self.output = if (nresults == 0)
+            json.Ref.init(self.gpa, .null) catch |err| log.fatal(err, "Occured when wrapping custom task output in a refcounted document", .{ .task = self.id })
+        else blk: {
+            const ref = json.fromLuaToRef(thread, RETURNED_VALUE) catch |err| switch (err) {
+                error.UnsupportedLuaType => log.lua.err(thread, error.RunContextUnsupportedLuaType, "Occured when reading and converting to Json the returned value from function used by custom stask from Lua thread stack", .{ .task = self.id }),
+                error.UnsupportedLuaKeyType => log.lua.err(thread, error.RunContextUnsupportedLuaKeyType, "Occured when reading and converting to Json the returned value from function used by custom stask from Lua thread stack", .{ .task = self.id }),
                 else => log.fatal(err, "Occured when reading and converting to Json the returned value from function used by custom stask from Lua thread stack", .{ .task = self.id }),
             };
-            self.thread.pop(nresults);
-            break :blk v;
+            thread.pop(nresults);
+            break :blk ref;
         };
-        self.output = json.Ref.init(self.gpa, result) catch |err| log.fatal(err, "Occured when wrapping custom task output in a refcounted document", .{ .task = self.id });
     }
 
-    pub fn getOutput(ptr: *const anyopaque) ?*const std.json.Value {
+    pub fn getOutputRef(ptr: *const anyopaque) ?*json.Ref {
         const self: *const @This() = @ptrCast(@alignCast(ptr));
-        if (self.output) |out| return out.get();
-        return null;
+        return self.output;
     }
 };
 
@@ -184,10 +211,9 @@ const RequestTask = struct {
         self.output = json.Ref.init(self.gpa, result) catch |err| log.fatal(err, "Occured when wrapping request output in a refcounted document", .{ .task = self.id });
     }
 
-    pub fn getOutput(ptr: *const anyopaque) ?*const std.json.Value {
+    pub fn getOutputRef(ptr: *const anyopaque) ?*json.Ref {
         const self: *const @This() = @ptrCast(@alignCast(ptr));
-        if (self.output) |out| return out.get();
-        return null;
+        return self.output;
     }
 };
 
@@ -208,7 +234,7 @@ const InitTask = struct {
         _ = ptr;
     }
 
-    pub fn getOutput(ptr: *const anyopaque) ?*const std.json.Value {
+    pub fn getOutputRef(ptr: *const anyopaque) ?*json.Ref {
         _ = ptr;
         return null;
     }
@@ -221,15 +247,20 @@ const InitTask = struct {
 //   - children / parents : adjacency lists of the DAG
 //   - pending            : number of children still running (atomic)
 //   - ready              : event signalled when pending drops to zero
-//   - spawned            : guards against double-enqueue under the mutex
+//   - spawned            : atomic flag; CAS makes the spawn walk idempotent
+//                          without a per-task mutex (saves memory + lock cost)
 //   - finished           : release-store after the vtable run_fn completes
 //                          so other tasks can safely read the output
 const Task = struct {
     const VTable = struct {
         deinit_fn: *const fn (*anyopaque) void,
         run_fn: *const fn (*anyopaque) void,
-        get_output_fn: *const fn (*const anyopaque) ?*const std.json.Value,
+        get_output_ref_fn: *const fn (*const anyopaque) ?*json.Ref,
     };
+
+    // White = unseen, Grey = on the current DFS path, Black = fully explored.
+    // Single map replaces the previous pair of HashMaps for cycle detection.
+    const Colour = enum(u8) { white, grey, black };
 
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -243,8 +274,7 @@ const Task = struct {
     parents: std.ArrayList(*@This()),
     pending: std.atomic.Value(usize),
     ready: std.Io.Event,
-    spawned: bool,
-    mutex: std.Io.Mutex,
+    spawned: std.atomic.Value(bool),
     finished: std.atomic.Value(bool),
 
     pub fn implement(comptime T: type, impl: *T) @This() {
@@ -253,7 +283,7 @@ const Task = struct {
             .vtable = &.{
                 .deinit_fn = T.deinit,
                 .run_fn = T.run,
-                .get_output_fn = T.getOutput,
+                .get_output_ref_fn = T.getOutputRef,
             },
             .arena = undefined,
             .gpa = undefined,
@@ -264,7 +294,6 @@ const Task = struct {
             .pending = undefined,
             .ready = undefined,
             .spawned = undefined,
-            .mutex = undefined,
             .finished = undefined,
         };
     }
@@ -274,8 +303,7 @@ const Task = struct {
         self.gpa = gpa;
         self.io = io;
         self.id = id;
-        self.spawned = false;
-        self.mutex = .init;
+        self.spawned = .init(false);
         self.finished = .init(false);
     }
 
@@ -293,54 +321,49 @@ const Task = struct {
         child.parents.append(self.gpa, self) catch |err| log.fatal(err, "Occured when appending parent dependency", .{});
     }
 
-    pub fn getOutput(self: *const @This()) ?*const std.json.Value {
-        return self.vtable.get_output_fn(self.ptr);
+    /// Shared refcounted document produced by this task, if any.
+    /// Callers that need the value tree use `ref.get()`; callers that hand the
+    /// document to Lua should use `json.pushRef` so the tree is not deep-copied.
+    pub fn getOutputRef(self: *const @This()) ?*json.Ref {
+        return self.vtable.get_output_ref_fn(self.ptr);
     }
 
-    // Classic white/grey/black DFS cycle detection over the children edges.
-    // `on_path` is the recursion stack (grey); `visited` is the set of nodes
-    // already fully explored (black).  A back-edge into the stack means a cycle.
+    // White/grey/black DFS cycle detection over the children edges using a
+    // single colour map (was two HashMaps).  Grey = recursion stack; a
+    // back-edge into grey means a cycle.  Black nodes are fully explored.
     pub fn isAcyclic(self: *@This()) bool {
-        var visited = std.AutoHashMap(*const @This(), void).init(self.gpa);
-        defer visited.deinit();
-        var on_path = std.AutoHashMap(*const @This(), void).init(self.gpa);
-        defer on_path.deinit();
-
-        return self.isAcyclicInner(&visited, &on_path);
+        var colour = std.AutoHashMap(*const @This(), Colour).init(self.gpa);
+        defer colour.deinit();
+        return self.isAcyclicInner(&colour);
     }
 
-    fn isAcyclicInner(self: *@This(), visited: *std.AutoHashMap(*const @This(), void), on_path: *std.AutoHashMap(*const @This(), void)) bool {
-        if (on_path.contains(self)) return false; // back-edge -> cycle
-        if (visited.contains(self)) return true;
+    fn isAcyclicInner(self: *@This(), colour: *std.AutoHashMap(*const @This(), Colour)) bool {
+        if (colour.get(self)) |c| switch (c) {
+            .grey => return false, // back-edge -> cycle
+            .black => return true,
+            .white => unreachable,
+        };
 
-        visited.put(self, {}) catch |err| log.fatal(err, "Occured memory when trying to add a new key into visited HashMap to determine if dependency graph is acyclic", .{});
-        on_path.put(self, {}) catch |err| log.fatal(err, "Occured when trying to add a new key into on_path HashMap to determine if dependency graph is acyclic", .{});
+        colour.put(self, .grey) catch |err| log.fatal(err, "Occured when marking task grey during cycle detection", .{});
 
         for (self.children.items) |child| {
-            if (!child.isAcyclicInner(visited, on_path)) return false;
+            if (!child.isAcyclicInner(colour)) return false;
         }
 
-        _ = on_path.remove(self);
+        colour.put(self, .black) catch |err| log.fatal(err, "Occured when marking task black during cycle detection", .{});
         return true;
     }
 
     // Recursively enqueue this task and all of its descendants into the
-    // I/O group.  The mutex + `spawned` flag make the walk idempotent when
-    // the same node is reached through multiple parents.
+    // I/O group.  An atomic CAS on `spawned` makes the walk idempotent when
+    // the same node is reached through multiple parents — no per-task mutex.
     //
     // `pending` is initialised to the number of children that must finish
     // before this task is allowed to run; `ready` starts unset and will be
     // signalled by the last finishing child.
     fn spawn(self: *@This(), group: *std.Io.Group) void {
-        self.mutex.lock(self.io) catch |err| {
-            group.cancel(self.io);
-            switch (err) {
-                error.Canceled => log.fatal(err, "Occured while mutex was locked", .{}),
-            }
-        };
-        defer self.mutex.unlock(self.io);
-        if (self.spawned) return;
-        self.spawned = true;
+        // Only the first arriver does the real work; others bail out.
+        if (self.spawned.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
 
         self.pending = .init(self.children.items.len);
         self.ready = .unset;
@@ -376,9 +399,119 @@ const Task = struct {
     }
 };
 
-// Owns the task map, the synthetic init root, and the I/O group used to
-// run the graph.  Public methods are thin wrappers around the singleton;
-// the real work lives in the methods below.
+// Fixed-size pool of Lua coroutines shared by all custom tasks.
+//
+// Each slot is a coroutine created with `main_vm.newThread()` and anchored in
+// the registry so the GC cannot collect it.  After a task finishes, the
+// coroutine is reset with `closeThread` (Lua 5.4+) and returned to `free`.
+// When the free list is empty, acquire waits on `available` until a release.
+//
+// Pool size is typically the Io async limit (cpu_count + 1) so concurrent
+// custom tasks can each hold a thread without unbounded growth.
+const LuaThreadPool = struct {
+    const Slot = struct {
+        thread: *zlua.Lua,
+        // Registry ref that keeps the thread object alive across GC cycles.
+        reg_ref: i32,
+    };
+
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    main_vm: *zlua.Lua,
+    slots: []Slot,
+    free: std.ArrayList(*zlua.Lua),
+    mutex: std.Io.Mutex,
+    available: std.Io.Event,
+    initialized: bool,
+
+    fn initEmpty(self: *@This()) void {
+        self.* = .{
+            .gpa = undefined,
+            .io = undefined,
+            .main_vm = undefined,
+            .slots = &.{},
+            .free = .empty,
+            .mutex = .init,
+            .available = .unset,
+            .initialized = false,
+        };
+    }
+
+    fn init(self: *@This(), gpa: std.mem.Allocator, io: std.Io, main_vm: *zlua.Lua, pool_size: usize) void {
+        const size = if (pool_size == 0) 1 else pool_size;
+        const slots = gpa.alloc(Slot, size) catch |err| log.fatal(err, "Occured when allocating Lua thread pool slots", .{});
+        var free: std.ArrayList(*zlua.Lua) = .empty;
+        free.ensureTotalCapacity(gpa, size) catch |err| log.fatal(err, "Occured when reserving Lua thread pool free list", .{});
+
+        for (slots) |*slot| {
+            // newThread pushes the thread object on the main VM stack; ref
+            // pops it into the registry so the coroutine stays alive.
+            const thread = main_vm.newThread();
+            const reg_ref = main_vm.ref(zlua.registry_index);
+            slot.* = .{ .thread = thread, .reg_ref = reg_ref };
+            free.appendAssumeCapacity(thread);
+        }
+
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .main_vm = main_vm,
+            .slots = slots,
+            .free = free,
+            .mutex = .init,
+            .available = .unset,
+            .initialized = true,
+        };
+    }
+
+    fn deinit(self: *@This()) void {
+        if (!self.initialized) return;
+        // Unref so the main VM can GC the thread objects on its own deinit.
+        for (self.slots) |slot| self.main_vm.unref(zlua.registry_index, slot.reg_ref);
+        self.free.deinit(self.gpa);
+        self.gpa.free(self.slots);
+        self.initialized = false;
+    }
+
+    // Block until a free coroutine is available, then take exclusive ownership.
+    // The loop tolerates spurious wakes and the race where a release runs
+    // between unlock and wait (re-check free after every wake).
+    fn acquire(self: *@This()) *zlua.Lua {
+        if (!self.initialized) log.fatal(error.LuaThreadPoolUninitialized, "Lua thread pool used before initLuaPool", .{});
+
+        while (true) {
+            self.mutex.lock(self.io) catch |err| log.fatal(err, "Occured while locking Lua thread pool", .{});
+            if (self.free.items.len > 0) {
+                const thread = self.free.pop().?;
+                self.mutex.unlock(self.io);
+                return thread;
+            }
+            // Arm the event while still holding the mutex so a concurrent
+            // release cannot set-then-be-overwritten before we wait.
+            self.available = .unset;
+            self.mutex.unlock(self.io);
+            self.available.wait(self.io) catch |err| log.fatal(err, "Occured while waiting for a free Lua thread", .{});
+        }
+    }
+
+    // Reset the coroutine and return it to the free list.
+    fn release(self: *@This(), thread: *zlua.Lua) void {
+        // closeThread resets the coroutine to a fresh (suspended, empty stack)
+        // state so it can be resumed with a new function on the next acquire.
+        thread.closeThread(null) catch |err| log.fatal(err, "Occured when resetting a pooled Lua thread", .{});
+
+        self.mutex.lock(self.io) catch |err| log.fatal(err, "Occured while locking Lua thread pool on release", .{});
+        self.free.append(self.gpa, thread) catch |err| log.fatal(err, "Occured when returning Lua thread to pool", .{});
+        // Always signal: waiters re-check free under the mutex, so extra
+        // sets are harmless and avoid lost-wakeup edge cases.
+        self.mutex.unlock(self.io);
+        self.available.set(self.io);
+    }
+};
+
+// Owns the task map, the synthetic init root, the Lua thread pool, and the
+// I/O group used to run the graph.  Public methods are thin wrappers around
+// the singleton; the real work lives in the methods below.
 const Scheduler = struct {
     init_instance: InitTask,
     init_task: Task,
@@ -388,9 +521,10 @@ const Scheduler = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     group: std.Io.Group,
+    lua_pool: LuaThreadPool,
 
-    pub fn init(self: *@This(), arena_instance: *std.heap.ArenaAllocator, gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ) void {
-        client.init(arena_instance, gpa, io, environ);
+    pub fn init(self: *@This(), arena_instance: *std.heap.ArenaAllocator, gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ, pool_size: usize) void {
+        client.init(arena_instance, gpa, io, environ, pool_size);
         self.arena_instance = arena_instance;
         self.arena = self.arena_instance.allocator();
         self.gpa = gpa;
@@ -399,6 +533,11 @@ const Scheduler = struct {
         self.init_task = self.init_instance.task();
         self.init_task.init(self.arena_instance, self.gpa, self.io, "");
         self.tasks = .init(self.gpa);
+        self.lua_pool.initEmpty();
+    }
+
+    pub fn initLuaPool(self: *@This(), main_vm: *zlua.Lua, pool_size: usize) void {
+        self.lua_pool.init(self.gpa, self.io, main_vm, pool_size);
     }
 
     pub fn deinit(self: *@This()) void {
@@ -410,6 +549,9 @@ const Scheduler = struct {
             self.gpa.free(entry.key_ptr.*);
         }
         self.tasks.deinit();
+        // Pool unrefs must run while the main VM is still alive (script deinit
+        // order: unref pool, then vm.deinit).
+        self.lua_pool.deinit();
         client.deinit();
     }
 
@@ -444,10 +586,10 @@ const Scheduler = struct {
         try self.addTask(id, task_ptr);
     }
 
-    pub fn newCustomTask(self: *@This(), id: []const u8, thread: *zlua.Lua, func_ref: i32, build_data_ref: i32) error{DuplicatedTaskId}!void {
+    pub fn newCustomTask(self: *@This(), id: []const u8, func_ref: i32, build_data_ref: i32) error{DuplicatedTaskId}!void {
         const instance = self.arena.create(CustomTask) catch |err| log.fatal(err, "Occured when creating Custom task: \"{s}\"", .{ .task = id });
         const task_ptr = self.gpa.create(Task) catch |err| log.fatal(err, "Occured when creating Custom task interface: \"{s}\"", .{ .task = id });
-        task_ptr.* = instance.task(self.arena, self.gpa, id, thread, func_ref, build_data_ref) catch |err| log.fatal(err, "Occured when implementing Custom task", .{ .task = id });
+        task_ptr.* = instance.task(self.arena, self.gpa, id, func_ref, build_data_ref) catch |err| log.fatal(err, "Occured when implementing Custom task", .{ .task = id });
         // Back-pointer so run() can walk only this node's dependency edges.
         instance.node = task_ptr;
         try self.addTask(id, task_ptr);

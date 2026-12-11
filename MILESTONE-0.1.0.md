@@ -8,6 +8,7 @@
   - assert all function arguments and return values, pre/postconditions and invariants
   - all memory must be statically allocated at startup. No memory may be dynamically allocated (or freed and reallocated) after initialization.
   - reorg tests ?
+  - improve current unit json tests
 - main quest:
   - ffi implementation:
     - check for no hidden control flow into the api inherited from LuaJIT

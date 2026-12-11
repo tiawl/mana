@@ -348,8 +348,6 @@ local function assert_nil(val, msg)
   print(string.format("    [ok] %s", msg))
 end
 
-
--- ---------------------------------------------------------------------------
 -- Helpers for the current FFI API:
 --   * ffi.ctype accepts array syntax ("int[10]")
 --   * ffi.cdata / ffi.set accept initializer sugar (scalar value or table);
@@ -358,7 +356,6 @@ end
 --   * ffi.get does not auto-deref pointer-to-struct/union for field access
 --   * ffi.get integer indexing is only for arrays/vectors; pointer deref is ffi.deref only
 --     (not ffi.get(ptr, 0)); use pointer arithmetic + ffi.deref for element access
--- ---------------------------------------------------------------------------
 local _int_t = ffi.ctype("libc", "int")
 local _long_t = ffi.ctype("libc", "long")
 local _llong_t = ffi.ctype("libc", "long long")
@@ -5980,12 +5977,10 @@ function build:testSuite()
   end
 
 
-  -- ============================================================
   -- Specialized casts introduced in place of monolithic ffi.cast
   -- (intcast / enumfromint / intfromenum / floatcast /
   --  intfromfloat / floatfromint / bitcast / ptrfromint /
   --  intfromptr / splat / abi) — positive edge cases only
-  -- ============================================================
   do
     local int_t = ffi.ctype("types", "int32_t")
     local uint_t = ffi.ctype("types", "uint32_t")
