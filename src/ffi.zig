@@ -4,63 +4,107 @@
 //! Provides an explicit, lower-level alternative to the LuaJIT FFI.  There
 //! are no silent integer promotions, array decays, or C-syntax sugar; every
 //! conversion and call must be expressed with the dedicated helpers
-//! (`ffi.int_cast`, `ffi.call`, etc.).  Call-argument marshalling also
+//! (`mana.ffi.int_cast`, `mana.ffi.call`, etc.).  Call-argument marshalling also
 //! rejects plain Lua numbers and strings: box them first with
-//! `ffi.cdata`, `ffi.struct_from_table`/`ffi.arr_from_table`/..., `ffi.int_cast`,
-//! `ffi.float_cast`, or `ffi.string_from_arr` / `ffi.string_from_ptr`.  Field and element writes use the
-//! dedicated `ffi.struct_new_index` / `ffi.arr_new_index` / `ffi.union_new_index` /
-//! `ffi.vec_new_index` / `ffi.ptr_new_deref` helpers and require the value to
+//! `mana.ffi.cdata`, `mana.ffi.struct_from_table`/`mana.ffi.arr_from_table`/..., `mana.ffi.int_cast`,
+//! `mana.ffi.float_cast`, or `mana.ffi.string_from_arr` / `mana.ffi.string_from_ptr`.  Field and element writes use the
+//! dedicated `mana.ffi.struct_new_index` / `mana.ffi.arr_new_index` / `mana.ffi.union_new_index` /
+//! `mana.ffi.vec_new_index` / `mana.ffi.ptr_new_deref` helpers and require the value to
 //! already be CData (no plain Lua numbers, strings, or tables).
 //! Types are first-class userdata (CType / CData) with predictable lifetime
 //! and metatype sharing for recursive structures.  The module is initialised
-//! once and then exposes distinct globals for the build and run contexts.
+//! once and published under `mana.ffi` for both the build and run contexts.
+//!
+//! Performance notes:
+//! - `ctype` results are interned in the namespace `defs` map after the first
+//!   successful Aro resolve, so repeated `ffi.ctype(ns, "T")` is a HashMap
+//!   lookup instead of a full C frontend compile.  Type strings are normalised
+//!   (`int *` / `int*` / collapsed keyword spacing) so equivalent spellings
+//!   share one cache entry.
+//! - `cdef` already populates the same map; va_list is a special-cased path.
+//! - Nested child CType nodes created during translation are gpa-backed and
+//!   force-freed with their root via `CNamespace.deinit`.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const zlua = @import("zlua");
 const aro = @import("aro");
 const c = @import("libffi");
-const log = @import("log");
+const report = @import("report");
 const build = @import("build");
 
-// errno preservation
+// errno model (snapshot at the FFI boundary)
 //
-// mana is Linux-only.  The stock Lua VM and the host allocator can overwrite
-// the thread-local errno.  To give ffi.errno (and any user code that inspects
-// errno after a C call) the same practical guarantee as LuaJIT, we save and
-// restore errno around every mana-controlled operation that can clobber it:
-//   - all cdata / temporary allocations (allocAligned),
-//   - the actual foreign call (ffi_call),
-//   - the libffi callback trampoline (entry and exit).
+// mana is Linux-only.  The practical LuaJIT-like guarantee is that errno after
+// a foreign call remains observable, even if mana then allocates / converts
+// return values.  We do **not** wrap the Lua VM allocator (that path is too
+// hot); instead:
 //
-// Activity that happens purely inside the stock Lua VM (ordinary Lua
-// allocations, user-installed debug hooks, the GC, ...) is outside our control
-// and is not covered; that is an inherent limit of not being a Lua fork.
+//   1. After every managed `ffi_call`, snapshot libc errno into the
+//      thread-local `last_errno` and re-publish it to libc after post-call
+//      cleanup (arena deinit, return cdata push, ...).
+//   2. Host ops that can clobber errno (`allocAligned`, callback body) still
+//      save/restore the live libc value so direct readers of
+//      `__errno_location()` (and `ffi.errno`) keep seeing the post-call
+//      value across mana-driven allocations.
+//   3. `mana.ffi.errno([n])` reads/writes `last_errno` and mirrors the value
+//      into libc so the two stay in sync.
+//
+// Pure Lua activity that never re-enters mana can still overwrite libc errno
+// via the stock frealloc path; that is the inherent limit of not being a
+// Lua fork.  Scripts that observe errno through `mana.ffi.errno` or that
+// re-enter mana before reading stay correct.
 
 // Use the same libc entry point the rest of the process uses.  std.c._errno()
-// is usually identical, but under some link configurations(static Zig bits
+// is usually identical, but under some link configurations (static Zig bits
 // + dynamic libc, or multiple libc copies) the two can point at different
 // TLS slots.  Always going through __errno_location keeps the value that a
 // real C call wrote visible to later FFI reads.
 extern "c" fn __errno_location() *c_int;
 
-// Save the current errno; pair with `errnoRestore`.
+// Cached per-thread address of errno; __errno_location is stable for a thread.
+threadlocal var errno_slot: ?*c_int = null;
+// Last errno observed at a managed FFI boundary (post-ffi_call, or set via
+// mana.ffi.errno).  Published back to libc after host cleanup so observers
+// of either last_errno or *__errno_location agree.
+threadlocal var last_errno: c_int = 0;
+
+fn errnoPtr() *c_int {
+    if (errno_slot) |p| return p;
+    const p: *c_int = __errno_location();
+    errno_slot = p;
+    return p;
+}
+
+// Save the current libc errno; pair with `errnoRestore`.
 pub fn errnoSave() c_int {
-    // Volatile + explicit call prevents the compiler from sinking the load
-    // across the preceding foreign call.
-    const p: *volatile c_int = @ptrCast(__errno_location());
+    // Volatile view prevents the compiler from sinking the load across a
+    // preceding foreign call.
+    const p: *volatile c_int = @ptrCast(errnoPtr());
     return p.*;
 }
 
-// Restore a previously saved errno value.
+// Restore a previously saved libc errno value.
 pub fn errnoRestore(saved: c_int) void {
-    const p: *volatile c_int = @ptrCast(__errno_location());
+    const p: *volatile c_int = @ptrCast(errnoPtr());
     p.* = saved;
 }
 
+// Record libc errno into the mana snapshot (call after ffi_call returns).
+fn errnoSnapshotFromLibc() void {
+    last_errno = errnoSave();
+}
+
+// Write the mana snapshot back to libc (call after host cleanup that may
+// have clobbered errno).
+fn errnoPublishSnapshot() void {
+    errnoRestore(last_errno);
+}
+
 fn allocAligned(allocator: std.mem.Allocator, alignment: std.mem.Alignment, size: usize) std.mem.Allocator.Error![]u8 {
-    // Preserve errno across the allocation so that a preceding C call's
-    // error status is still visible to the user after mana creates cdata.
+    // Preserve the live libc errno across the allocation so a preceding C
+    // call's status (or an explicit set via __errno_location / ffi.errno)
+    // remains visible after mana creates cdata.
     const saved = errnoSave();
     defer errnoRestore(saved);
 
@@ -81,6 +125,51 @@ fn isVaListTypeName(name: []const u8) bool {
         std.mem.eql(u8, name, "__builtin_va_list") or
         std.mem.eql(u8, name, "__va_list_tag") or
         std.mem.eql(u8, name, "std::va_list");
+}
+
+// Canonicalise a ctype request string for the defs intern table.
+//
+// Goals:
+//   - "int *" and "int*" share one cache entry
+//   - "unsigned  long" collapses to "unsigned long"
+//   - leading/trailing whitespace is stripped
+// Spaces that separate type keywords are preserved; spaces adjacent to
+// declarator punctuation (* [ ] ( ) ,) are removed.
+//
+// Writes into `buf` (must be at least `raw.len` bytes).  Returns the
+// normalised slice (a sub-slice of `buf`).
+fn normalizeCTypeString(raw: []const u8, buf: []u8) []const u8 {
+    const trimmed = std.mem.trim(u8, raw, &std.ascii.whitespace);
+    if (trimmed.len == 0) return buf[0..0];
+    std.debug.assert(buf.len >= trimmed.len);
+
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < trimmed.len) {
+        const ch = trimmed[i];
+        if (std.ascii.isWhitespace(ch)) {
+            // Skip the whole whitespace run, then decide whether a single
+            // separating space is needed between two identifier-like chars.
+            var j = i + 1;
+            while (j < trimmed.len and std.ascii.isWhitespace(trimmed[j])) : (j += 1) {}
+            const prev = if (out_len > 0) buf[out_len - 1] else 0;
+            const next = if (j < trimmed.len) trimmed[j] else 0;
+            const prev_id = std.ascii.isAlphanumeric(prev) or prev == '_';
+            const next_id = std.ascii.isAlphanumeric(next) or next == '_';
+            // Keep one space only between keywords / identifiers
+            // ("unsigned long", "struct Foo").  Drop spaces next to *[](), etc.
+            if (prev_id and next_id) {
+                buf[out_len] = ' ';
+                out_len += 1;
+            }
+            i = j;
+            continue;
+        }
+        buf[out_len] = ch;
+        out_len += 1;
+        i += 1;
+    }
+    return buf[0..out_len];
 }
 
 // True when `s` is a single C identifier (no spaces, pointers, arrays, ...).
@@ -285,8 +374,8 @@ fn isSystemVaListTagRecord(rec: anytype, comp: *const aro.Compilation) bool {
 
 var singleton: Ffi = undefined;
 
-pub fn init(arena_instance: *std.heap.ArenaAllocator, gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ) void {
-    singleton.init(arena_instance, gpa, io, environ);
+pub fn init(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ) void {
+    singleton.init(gpa, io, environ);
 }
 
 pub fn deinit() void {
@@ -301,52 +390,67 @@ pub fn setRunGlobals(vm: *zlua.Lua, run_wrong_context_fn: zlua.CFn) void {
     singleton.setRunGlobals(vm, run_wrong_context_fn);
 }
 
+// Push the `mana.ffi` table onto the stack (or fatal if missing).
+fn pushFfiTable(vm: *zlua.Lua) void {
+    _ = vm.getGlobal("mana");
+    if (vm.typeOf(-1) != .table) {
+        vm.pop(1);
+        report.fatal(error.FfiMissingManaTable, "mana global table is missing; FFI is not initialised", .{});
+    }
+    _ = vm.getField(-1, "ffi");
+    if (vm.typeOf(-1) != .table) {
+        vm.pop(2);
+        report.fatal(error.FfiMissingManaFfiTable, "mana.ffi table is missing; FFI is not initialised", .{});
+    }
+    vm.remove(-2);
+}
+
 // Lua CFunction wrappers that forward into the Ffi singleton.  The same
 // set of names is installed in both build and run contexts; setRunGlobals
 // can replace individual entries with a wrong-context stub when needed.
 const ffi = struct {
     fn address_of(vm: *zlua.Lua) i32 {
-        return singleton.address_of(vm);
+        return singleton.addressOf(vm);
     }
 
     fn int_cast(vm: *zlua.Lua) i32 {
-        return singleton.int_cast(vm);
+        return singleton.intCast(vm);
     }
 
     fn enum_from_int(vm: *zlua.Lua) i32 {
-        return singleton.enum_from_int(vm);
+        return singleton.enumFromInt(vm);
     }
 
     fn int_from_enum(vm: *zlua.Lua) i32 {
-        return singleton.int_from_enum(vm);
+        return singleton.intFromEnum(vm);
     }
 
     fn float_cast(vm: *zlua.Lua) i32 {
-        return singleton.float_cast(vm);
+        return singleton.floatCast(vm);
     }
 
     fn int_from_float(vm: *zlua.Lua) i32 {
-        return singleton.int_from_float(vm);
+        return singleton.intFromFloat(vm);
     }
 
     fn float_from_int(vm: *zlua.Lua) i32 {
-        return singleton.float_from_int(vm);
+        return singleton.floatFromInt(vm);
     }
 
     fn bit_cast(vm: *zlua.Lua) i32 {
-        return singleton.bit_cast(vm);
+        return singleton.bitCast(vm);
     }
 
     fn ptr_cast(vm: *zlua.Lua) i32 {
-        return singleton.ptr_cast(vm);
+        return singleton.ptrCast(vm);
     }
 
     fn ptr_from_int(vm: *zlua.Lua) i32 {
-        return singleton.ptr_from_int(vm);
+        return singleton.ptrFromInt(vm);
     }
 
     fn int_from_ptr(vm: *zlua.Lua) i32 {
-        return singleton.int_from_ptr(vm);
+        return singleton.intFromPtr(vm);
     }
 
     fn callback(vm: *zlua.Lua) i32 {
@@ -378,51 +482,51 @@ const ffi = struct {
     }
 
     fn struct_from_table(vm: *zlua.Lua) i32 {
-        return singleton.struct_from_table(vm);
+        return singleton.structFromTable(vm);
     }
 
     fn union_from_table(vm: *zlua.Lua) i32 {
-        return singleton.union_from_table(vm);
+        return singleton.unionFromTable(vm);
     }
 
     fn arr_from_table(vm: *zlua.Lua) i32 {
-        return singleton.arr_from_table(vm);
+        return singleton.arrFromTable(vm);
     }
 
     fn vec_from_table(vm: *zlua.Lua) i32 {
-        return singleton.vec_from_table(vm);
+        return singleton.vecFromTable(vm);
     }
 
     fn table_from_struct(vm: *zlua.Lua) i32 {
-        return singleton.table_from_struct(vm);
+        return singleton.tableFromStruct(vm);
     }
 
     fn table_from_union(vm: *zlua.Lua) i32 {
-        return singleton.table_from_union(vm);
+        return singleton.tableFromUnion(vm);
     }
 
     fn table_from_arr(vm: *zlua.Lua) i32 {
-        return singleton.table_from_arr(vm);
+        return singleton.tableFromArr(vm);
     }
 
     fn table_from_vec(vm: *zlua.Lua) i32 {
-        return singleton.table_from_vec(vm);
+        return singleton.tableFromVec(vm);
     }
 
     fn arr_splat(vm: *zlua.Lua) i32 {
-        return singleton.arr_splat(vm);
+        return singleton.arrSplat(vm);
     }
 
     fn vec_splat(vm: *zlua.Lua) i32 {
-        return singleton.vec_splat(vm);
+        return singleton.vecSplat(vm);
     }
 
     fn struct_splat(vm: *zlua.Lua) i32 {
-        return singleton.struct_splat(vm);
+        return singleton.structSplat(vm);
     }
 
     fn union_splat(vm: *zlua.Lua) i32 {
-        return singleton.union_splat(vm);
+        return singleton.unionSplat(vm);
     }
 
     fn abi(vm: *zlua.Lua) i32 {
@@ -430,59 +534,59 @@ const ffi = struct {
     }
 
     fn static_size_of(vm: *zlua.Lua) i32 {
-        return singleton.static_size_of(vm);
+        return singleton.staticSizeOf(vm);
     }
 
     fn runtime_size_of(vm: *zlua.Lua) i32 {
-        return singleton.runtime_size_of(vm);
+        return singleton.runtimeSizeOf(vm);
     }
 
     fn align_of(vm: *zlua.Lua) i32 {
-        return singleton.align_of(vm);
+        return singleton.alignOf(vm);
     }
 
     fn offset_of(vm: *zlua.Lua) i32 {
-        return singleton.offset_of(vm);
+        return singleton.offsetOf(vm);
     }
 
     fn string_from_arr(vm: *zlua.Lua) i32 {
-        return singleton.string_from_arr(vm);
+        return singleton.stringFromArr(vm);
     }
 
     fn string_from_ptr(vm: *zlua.Lua) i32 {
-        return singleton.string_from_ptr(vm);
+        return singleton.stringFromPtr(vm);
     }
 
     fn type_of(vm: *zlua.Lua) i32 {
-        return singleton.type_of(vm);
+        return singleton.typeOf(vm);
     }
 
     fn static_type_info(vm: *zlua.Lua) i32 {
-        return singleton.static_type_info(vm);
+        return singleton.staticTypeInfo(vm);
     }
 
     fn runtime_type_info(vm: *zlua.Lua) i32 {
-        return singleton.runtime_type_info(vm);
+        return singleton.runtimeTypeInfo(vm);
     }
 
     fn number_from_int(vm: *zlua.Lua) i32 {
-        return singleton.number_from_int(vm);
+        return singleton.numberFromInt(vm);
     }
 
     fn number_from_float(vm: *zlua.Lua) i32 {
-        return singleton.number_from_float(vm);
+        return singleton.numberFromFloat(vm);
     }
 
     fn bool_from_int(vm: *zlua.Lua) i32 {
-        return singleton.bool_from_int(vm);
+        return singleton.boolFromInt(vm);
     }
 
     fn bool_from_float(vm: *zlua.Lua) i32 {
-        return singleton.bool_from_float(vm);
+        return singleton.boolFromFloat(vm);
     }
 
     fn nil_from_nullptr(vm: *zlua.Lua) i32 {
-        return singleton.nil_from_nullptr(vm);
+        return singleton.nilFromNullptr(vm);
     }
 
     fn metatype(vm: *zlua.Lua) i32 {
@@ -494,7 +598,7 @@ const ffi = struct {
     }
 
     fn clear_metatype(vm: *zlua.Lua) i32 {
-        return singleton.clear_metatype(vm);
+        return singleton.clearMetatype(vm);
     }
 
     fn gc(vm: *zlua.Lua) i32 {
@@ -502,263 +606,267 @@ const ffi = struct {
     }
 
     fn clear_gc(vm: *zlua.Lua) i32 {
-        return singleton.clear_gc(vm);
+        return singleton.clearGc(vm);
     }
 
     fn call(vm: *zlua.Lua) i32 {
         return singleton.call(vm);
     }
 
+    fn errno(vm: *zlua.Lua) i32 {
+        return singleton.errno(vm);
+    }
+
     fn arr_index(vm: *zlua.Lua) i32 {
-        return singleton.arr_index(vm);
+        return singleton.arrIndex(vm);
     }
 
     fn struct_index(vm: *zlua.Lua) i32 {
-        return singleton.struct_index(vm);
+        return singleton.structIndex(vm);
     }
 
     fn union_index(vm: *zlua.Lua) i32 {
-        return singleton.union_index(vm);
+        return singleton.unionIndex(vm);
     }
 
     fn vec_index(vm: *zlua.Lua) i32 {
-        return singleton.vec_index(vm);
+        return singleton.vecIndex(vm);
     }
 
     fn arr_new_index(vm: *zlua.Lua) i32 {
-        return singleton.arr_new_index(vm);
+        return singleton.arrNewIndex(vm);
     }
 
     fn struct_new_index(vm: *zlua.Lua) i32 {
-        return singleton.struct_new_index(vm);
+        return singleton.structNewIndex(vm);
     }
 
     fn union_new_index(vm: *zlua.Lua) i32 {
-        return singleton.union_new_index(vm);
+        return singleton.unionNewIndex(vm);
     }
 
     fn vec_new_index(vm: *zlua.Lua) i32 {
-        return singleton.vec_new_index(vm);
+        return singleton.vecNewIndex(vm);
     }
 
     fn ptr_new_deref(vm: *zlua.Lua) i32 {
-        return singleton.ptr_new_deref(vm);
+        return singleton.ptrNewDeref(vm);
     }
 
     fn vec_add(vm: *zlua.Lua) i32 {
-        return singleton.vec_add(vm);
+        return singleton.vecAdd(vm);
     }
 
     fn vec_sub(vm: *zlua.Lua) i32 {
-        return singleton.vec_sub(vm);
+        return singleton.vecSub(vm);
     }
 
     fn vec_mul(vm: *zlua.Lua) i32 {
-        return singleton.vec_mul(vm);
+        return singleton.vecMul(vm);
     }
 
     fn vec_div(vm: *zlua.Lua) i32 {
-        return singleton.vec_div(vm);
+        return singleton.vecDiv(vm);
     }
 
     fn vec_mod(vm: *zlua.Lua) i32 {
-        return singleton.vec_mod(vm);
+        return singleton.vecMod(vm);
     }
 
     fn vec_unm(vm: *zlua.Lua) i32 {
-        return singleton.vec_unm(vm);
+        return singleton.vecUnm(vm);
     }
 
     fn vec_pow(vm: *zlua.Lua) i32 {
-        return singleton.vec_pow(vm);
+        return singleton.vecPow(vm);
     }
 
     fn vec_band(vm: *zlua.Lua) i32 {
-        return singleton.vec_band(vm);
+        return singleton.vecBand(vm);
     }
 
     fn vec_bor(vm: *zlua.Lua) i32 {
-        return singleton.vec_bor(vm);
+        return singleton.vecBor(vm);
     }
 
     fn vec_bxor(vm: *zlua.Lua) i32 {
-        return singleton.vec_bxor(vm);
+        return singleton.vecBxor(vm);
     }
 
     fn vec_bnot(vm: *zlua.Lua) i32 {
-        return singleton.vec_bnot(vm);
+        return singleton.vecBnot(vm);
     }
 
     fn vec_shl(vm: *zlua.Lua) i32 {
-        return singleton.vec_shl(vm);
+        return singleton.vecShl(vm);
     }
 
     fn vec_shr(vm: *zlua.Lua) i32 {
-        return singleton.vec_shr(vm);
+        return singleton.vecShr(vm);
     }
 
     fn ptr_deref(vm: *zlua.Lua) i32 {
-        return singleton.ptr_deref(vm);
+        return singleton.ptrDeref(vm);
     }
 
     fn ptr_add(vm: *zlua.Lua) i32 {
-        return singleton.ptr_add(vm);
+        return singleton.ptrAdd(vm);
     }
 
     fn ptr_sub(vm: *zlua.Lua) i32 {
-        return singleton.ptr_sub(vm);
+        return singleton.ptrSub(vm);
     }
 
     fn ptr_diff(vm: *zlua.Lua) i32 {
-        return singleton.ptr_diff(vm);
+        return singleton.ptrDiff(vm);
     }
 
     fn ptr_eq(vm: *zlua.Lua) i32 {
-        return singleton.ptr_eq(vm);
+        return singleton.ptrEq(vm);
     }
 
     fn ptr_lt(vm: *zlua.Lua) i32 {
-        return singleton.ptr_lt(vm);
+        return singleton.ptrLt(vm);
     }
 
     fn ptr_le(vm: *zlua.Lua) i32 {
-        return singleton.ptr_le(vm);
+        return singleton.ptrLe(vm);
     }
 
     fn int64_add(vm: *zlua.Lua) i32 {
-        return singleton.int64_add(vm);
+        return singleton.int64Add(vm);
     }
 
     fn int64_sub(vm: *zlua.Lua) i32 {
-        return singleton.int64_sub(vm);
+        return singleton.int64Sub(vm);
     }
 
     fn int64_mul(vm: *zlua.Lua) i32 {
-        return singleton.int64_mul(vm);
+        return singleton.int64Mul(vm);
     }
 
     fn int64_div(vm: *zlua.Lua) i32 {
-        return singleton.int64_div(vm);
+        return singleton.int64Div(vm);
     }
 
     fn int64_mod(vm: *zlua.Lua) i32 {
-        return singleton.int64_mod(vm);
+        return singleton.int64Mod(vm);
     }
 
     fn int64_unm(vm: *zlua.Lua) i32 {
-        return singleton.int64_unm(vm);
+        return singleton.int64Unm(vm);
     }
 
     fn int64_pow(vm: *zlua.Lua) i32 {
-        return singleton.int64_pow(vm);
+        return singleton.int64Pow(vm);
     }
 
     fn int64_eq(vm: *zlua.Lua) i32 {
-        return singleton.int64_eq(vm);
+        return singleton.int64Eq(vm);
     }
 
     fn int64_lt(vm: *zlua.Lua) i32 {
-        return singleton.int64_lt(vm);
+        return singleton.int64Lt(vm);
     }
 
     fn int64_le(vm: *zlua.Lua) i32 {
-        return singleton.int64_le(vm);
+        return singleton.int64Le(vm);
     }
 
     fn int64_band(vm: *zlua.Lua) i32 {
-        return singleton.int64_band(vm);
+        return singleton.int64Band(vm);
     }
 
     fn int64_bor(vm: *zlua.Lua) i32 {
-        return singleton.int64_bor(vm);
+        return singleton.int64Bor(vm);
     }
 
     fn int64_bxor(vm: *zlua.Lua) i32 {
-        return singleton.int64_bxor(vm);
+        return singleton.int64Bxor(vm);
     }
 
     fn int64_bnot(vm: *zlua.Lua) i32 {
-        return singleton.int64_bnot(vm);
+        return singleton.int64Bnot(vm);
     }
 
     fn int64_shl(vm: *zlua.Lua) i32 {
-        return singleton.int64_shl(vm);
+        return singleton.int64Shl(vm);
     }
 
     fn int64_shr(vm: *zlua.Lua) i32 {
-        return singleton.int64_shr(vm);
+        return singleton.int64Shr(vm);
     }
 
     fn uint64_add(vm: *zlua.Lua) i32 {
-        return singleton.uint64_add(vm);
+        return singleton.uint64Add(vm);
     }
 
     fn uint64_sub(vm: *zlua.Lua) i32 {
-        return singleton.uint64_sub(vm);
+        return singleton.uint64Sub(vm);
     }
 
     fn uint64_mul(vm: *zlua.Lua) i32 {
-        return singleton.uint64_mul(vm);
+        return singleton.uint64Mul(vm);
     }
 
     fn uint64_div(vm: *zlua.Lua) i32 {
-        return singleton.uint64_div(vm);
+        return singleton.uint64Div(vm);
     }
 
     fn uint64_mod(vm: *zlua.Lua) i32 {
-        return singleton.uint64_mod(vm);
+        return singleton.uint64Mod(vm);
     }
 
     fn uint64_unm(vm: *zlua.Lua) i32 {
-        return singleton.uint64_unm(vm);
+        return singleton.uint64Unm(vm);
     }
 
     fn uint64_pow(vm: *zlua.Lua) i32 {
-        return singleton.uint64_pow(vm);
+        return singleton.uint64Pow(vm);
     }
 
     fn uint64_eq(vm: *zlua.Lua) i32 {
-        return singleton.uint64_eq(vm);
+        return singleton.uint64Eq(vm);
     }
 
     fn uint64_lt(vm: *zlua.Lua) i32 {
-        return singleton.uint64_lt(vm);
+        return singleton.uint64Lt(vm);
     }
 
     fn uint64_le(vm: *zlua.Lua) i32 {
-        return singleton.uint64_le(vm);
+        return singleton.uint64Le(vm);
     }
 
     fn uint64_band(vm: *zlua.Lua) i32 {
-        return singleton.uint64_band(vm);
+        return singleton.uint64Band(vm);
     }
 
     fn uint64_bor(vm: *zlua.Lua) i32 {
-        return singleton.uint64_bor(vm);
+        return singleton.uint64Bor(vm);
     }
 
     fn uint64_bxor(vm: *zlua.Lua) i32 {
-        return singleton.uint64_bxor(vm);
+        return singleton.uint64Bxor(vm);
     }
 
     fn uint64_bnot(vm: *zlua.Lua) i32 {
-        return singleton.uint64_bnot(vm);
+        return singleton.uint64Bnot(vm);
     }
 
     fn uint64_shl(vm: *zlua.Lua) i32 {
-        return singleton.uint64_shl(vm);
+        return singleton.uint64Shl(vm);
     }
 
     fn uint64_shr(vm: *zlua.Lua) i32 {
-        return singleton.uint64_shr(vm);
+        return singleton.uint64Shr(vm);
     }
 
     fn is_ctype(vm: *zlua.Lua) i32 {
-        return singleton.is_ctype(vm);
+        return singleton.isCtype(vm);
     }
 
     fn is_cdata(vm: *zlua.Lua) i32 {
-        return singleton.is_cdata(vm);
+        return singleton.isCdata(vm);
     }
 
     const CType = struct {
@@ -771,69 +879,91 @@ const ffi = struct {
         fn __tostring(vm: *zlua.Lua) i32 {
             return singleton.cdataToString(vm);
         }
+
         fn __gc(vm: *zlua.Lua) i32 {
             return singleton.cdataGc(vm);
         }
+
         fn __index(vm: *zlua.Lua) i32 {
             return singleton.cdataIndex(vm);
         }
+
         fn __newindex(vm: *zlua.Lua) i32 {
             return singleton.cdataNewIndex(vm);
         }
+
         fn __call(vm: *zlua.Lua) i32 {
             return singleton.cdataCall(vm);
         }
+
         fn __len(vm: *zlua.Lua) i32 {
             return singleton.cdataUnaryOp(vm, .__len);
         }
+
         fn __unm(vm: *zlua.Lua) i32 {
             return singleton.cdataUnaryOp(vm, .__unm);
         }
+
         fn __bnot(vm: *zlua.Lua) i32 {
             return singleton.cdataUnaryOp(vm, .__bnot);
         }
+
         fn __add(vm: *zlua.Lua) i32 {
             return singleton.cdataBinaryOp(vm, .__add);
         }
+
         fn __sub(vm: *zlua.Lua) i32 {
             return singleton.cdataBinaryOp(vm, .__sub);
         }
+
         fn __mul(vm: *zlua.Lua) i32 {
             return singleton.cdataBinaryOp(vm, .__mul);
         }
+
         fn __div(vm: *zlua.Lua) i32 {
             return singleton.cdataBinaryOp(vm, .__div);
         }
+
         fn __mod(vm: *zlua.Lua) i32 {
             return singleton.cdataBinaryOp(vm, .__mod);
         }
+
         fn __pow(vm: *zlua.Lua) i32 {
             return singleton.cdataBinaryOp(vm, .__pow);
         }
+
         fn __concat(vm: *zlua.Lua) i32 {
             return singleton.cdataBinaryOp(vm, .__concat);
         }
+
         fn __eq(vm: *zlua.Lua) i32 {
             return singleton.cdataBinaryOp(vm, .__eq);
         }
+
         fn __lt(vm: *zlua.Lua) i32 {
             return singleton.cdataBinaryOp(vm, .__lt);
         }
+
         fn __le(vm: *zlua.Lua) i32 {
             return singleton.cdataBinaryOp(vm, .__le);
         }
+
         fn __band(vm: *zlua.Lua) i32 {
             return singleton.cdataBinaryOp(vm, .__band);
         }
+
         fn __bor(vm: *zlua.Lua) i32 {
             return singleton.cdataBinaryOp(vm, .__bor);
         }
+
         fn __bxor(vm: *zlua.Lua) i32 {
             return singleton.cdataBinaryOp(vm, .__bxor);
         }
+
         fn __shl(vm: *zlua.Lua) i32 {
             return singleton.cdataBinaryOp(vm, .__shl);
         }
+
         fn __shr(vm: *zlua.Lua) i32 {
             return singleton.cdataBinaryOp(vm, .__shr);
         }
@@ -1040,9 +1170,10 @@ const Callback = struct {
     func_ct: *CType,
     lua_ref: c_int,
     vm: *zlua.Lua,
+    ffi: *Ffi,
 };
 
-fn cFromLua(arena: std.mem.Allocator, vm: *zlua.Lua, index: i32, ct: *const CType) (std.mem.Allocator.Error || error{ CFromLuaUnsupportedFfiType, ExpectedInteger, ExpectedNumber, ExpectedUserdata })!?*anyopaque {
+fn cFromLua(arena_allocator: std.mem.Allocator, vm: *zlua.Lua, index: i32, ct: *const CType) (std.mem.Allocator.Error || error{ CFromLuaUnsupportedFfiType, ExpectedInteger, ExpectedNumber, ExpectedUserdata })!?*anyopaque {
     if (CData.is(vm, index)) {
         const cd = try vm.toUserdata(CData, index);
         const same_tag = std.meta.activeTag(cd.ctype.inner) == std.meta.activeTag(ct.inner);
@@ -1052,13 +1183,13 @@ fn cFromLua(arena: std.mem.Allocator, vm: *zlua.Lua, index: i32, ct: *const CTyp
                 .int => |i| {
                     // Exact integer kind only; use ffi.int_cast for signedness/width changes.
                     if (cd.ctype.inner.int != i) return error.CFromLuaUnsupportedFfiType;
-                    const storage = try arena.create(Storage);
+                    const storage = try arena_allocator.create(Storage);
                     return cFromLuaCDataIntegerCase(storage, cd, i, i);
                 },
                 .float => |f| {
                     const cd_f = cd.ctype.inner.float;
                     if (cd_f != f) return error.CFromLuaUnsupportedFfiType;
-                    var storage = try arena.create(Storage);
+                    var storage = try arena_allocator.create(Storage);
                     const size = ct.sizeOf();
                     @memcpy(std.mem.asBytes(storage)[0..size], @as([*]const u8, @ptrCast(cd.value))[0..size]);
                     return switch (f) {
@@ -1069,34 +1200,34 @@ fn cFromLua(arena: std.mem.Allocator, vm: *zlua.Lua, index: i32, ct: *const CTyp
                     };
                 },
                 .bool => {
-                    var storage = try arena.create(Storage);
+                    var storage = try arena_allocator.create(Storage);
                     storage.uint = if (@as(*const u8, @ptrCast(cd.value)).* != 0) 1 else 0;
                     return &storage.uint;
                 },
                 .pointer, .null => {
-                    var storage = try arena.create(Storage);
-                    storage.ptr = @as(*const ?*anyopaque, @ptrCast(@alignCast(cd.value))).*;
+                    var storage = try arena_allocator.create(Storage);
+                    storage.ptr = @as(*align(1) const ?*anyopaque, @ptrCast(cd.value)).*;
                     return @ptrCast(&storage.ptr);
                 },
                 .@"struct", .@"union", .array, .vector => {
                     const size = ct.sizeOf();
                     if (size == 0) return @ptrCast(@constCast(cd.value));
-                    const buf = try allocAligned(arena, ct.alignOf(), size);
+                    const buf = try allocAligned(arena_allocator, ct.alignOf(), size);
                     @memcpy(buf[0..size], @as([*]const u8, @ptrCast(cd.value))[0..size]);
                     return @ptrCast(buf.ptr);
                 },
                 // Opaque va_list handle: same ABI as a pointer - libffi gets a
                 // pointer to the handle slot (ffi_type_pointer).
                 .va_list => {
-                    var storage = try arena.create(Storage);
-                    storage.ptr = @as(*const ?*anyopaque, @ptrCast(@alignCast(cd.value))).*;
+                    var storage = try arena_allocator.create(Storage);
+                    storage.ptr = @as(*align(1) const ?*anyopaque, @ptrCast(cd.value)).*;
                     return @ptrCast(&storage.ptr);
                 },
                 .@"enum" => |e| {
                     // Exact enum tag kind only; no cross-width/signedness conversion.
                     const tag_ct = cd.ctype.inner.@"enum".tag;
                     if (tag_ct.inner.int != e.tag.inner.int) return error.CFromLuaUnsupportedFfiType;
-                    const storage = try arena.create(Storage);
+                    const storage = try arena_allocator.create(Storage);
                     return cFromLuaCDataIntegerCase(storage, cd, tag_ct.inner.int, e.tag.inner.int);
                 },
                 else => return error.CFromLuaUnsupportedFfiType,
@@ -1118,7 +1249,7 @@ fn cFromLua(arena: std.mem.Allocator, vm: *zlua.Lua, index: i32, ct: *const CTyp
     // every conversion is an explicit path into the FFI.  Only exact-type
     // CData, light userdata for pointers, and Lua tables for struct/union
     // initialisers remain accepted here.
-    var storage = try arena.create(Storage);
+    var storage = try arena_allocator.create(Storage);
     switch (ct.inner) {
         // Plain Lua numbers / booleans are not accepted for scalar
         // parameters.  Box with ffi.cdata / ffi.int_cast / ffi.float_cast /
@@ -1129,7 +1260,7 @@ fn cFromLua(arena: std.mem.Allocator, vm: *zlua.Lua, index: i32, ct: *const CTyp
             const cd = try vm.toUserdata(CData, index);
             storage.ptr = switch (cd.ctype.inner) {
                 .func => @ptrCast(@constCast(cd.value)),
-                .pointer => @as(*const ?*anyopaque, @ptrCast(@alignCast(cd.value))).*,
+                .pointer => @as(*align(1) const ?*anyopaque, @ptrCast(cd.value)).*,
                 else => return error.CFromLuaUnsupportedFfiType,
             };
             return @ptrCast(&storage.ptr);
@@ -1148,7 +1279,7 @@ fn cFromLua(arena: std.mem.Allocator, vm: *zlua.Lua, index: i32, ct: *const CTyp
                     // ffi.ptr_cast for arrays and other aggregates.
                     storage.ptr = switch (cd.ctype.inner) {
                         .func => @ptrCast(@constCast(cd.value)),
-                        .pointer, .null => @as(*const ?*anyopaque, @ptrCast(@alignCast(cd.value))).*,
+                        .pointer, .null => @as(*align(1) const ?*anyopaque, @ptrCast(cd.value)).*,
                         else => return error.CFromLuaUnsupportedFfiType,
                     };
                 },
@@ -1160,7 +1291,7 @@ fn cFromLua(arena: std.mem.Allocator, vm: *zlua.Lua, index: i32, ct: *const CTyp
             if (vm.typeOf(index) != .table) return error.CFromLuaUnsupportedFfiType;
 
             const size = ct.sizeOf();
-            const buf = try allocAligned(arena, ct.alignOf(), if (size == 0) 1 else size);
+            const buf = try allocAligned(arena_allocator, ct.alignOf(), if (size == 0) 1 else size);
             @memset(buf[0..size], 0);
 
             for (rec.fields, 0..) |field, i| {
@@ -1176,7 +1307,7 @@ fn cFromLua(arena: std.mem.Allocator, vm: *zlua.Lua, index: i32, ct: *const CTyp
 
                 if (vm.typeOf(-1) != .nil) {
                     const field_val_index: i32 = -1;
-                    const field_ptr = try cFromLua(arena, vm, field_val_index, field.type);
+                    const field_ptr = try cFromLua(arena_allocator, vm, field_val_index, field.type);
                     if (field_ptr) |src| {
                         const fsize = field.type.sizeOf();
                         if (fsize > 0) @memcpy(buf[field.offset .. field.offset + fsize], @as([*]const u8, @ptrCast(src))[0..fsize]);
@@ -1190,7 +1321,7 @@ fn cFromLua(arena: std.mem.Allocator, vm: *zlua.Lua, index: i32, ct: *const CTyp
     }
 }
 
-fn luaFromC(arena: std.mem.Allocator, vm: *zlua.Lua, ct: *CType, storage: *const Storage) void {
+fn luaFromC(arena_allocator: std.mem.Allocator, vm: *zlua.Lua, ct: *CType, storage: *const Storage) void {
     switch (ct.inner) {
         .void => {},
         .int => |i| switch (i) {
@@ -1211,7 +1342,7 @@ fn luaFromC(arena: std.mem.Allocator, vm: *zlua.Lua, ct: *CType, storage: *const
             .ulong_long => if (storage.u64 <= std.math.maxInt(i64)) {
                 vm.pushInteger(@intCast(storage.u64));
             } else vm.pushNumber(@floatFromInt(storage.u64)),
-            else => log.lua.err(vm, error.LuaFromCUnsupportedCtype, "Unsupported integer width for return conversion", .{ .type = @tagName(i) }),
+            else => report.lua.err(vm, error.LuaFromCUnsupportedCtype, "Unsupported integer width for return conversion", .{ .type = @tagName(i) }),
         },
         .float => |f| switch (f) {
             .float => vm.pushNumber(storage.f32),
@@ -1222,15 +1353,15 @@ fn luaFromC(arena: std.mem.Allocator, vm: *zlua.Lua, ct: *CType, storage: *const
         .bool => vm.pushBoolean(storage.uint != 0),
         .pointer, .null => if (storage.ptr) |p| {
             var cd: CData = undefined;
-            const ptr_storage = arena.create(?*anyopaque) catch |err| log.fatal(err, "Occured when allocating memory for luaFromC pointer case", .{});
+            const ptr_storage = arena_allocator.create(?*anyopaque) catch |err| report.fatal(err, "Occured when allocating memory for luaFromC pointer case", .{});
             ptr_storage.* = p;
             // Share the canonical type node so CType.__eq and ffi.metatype work
             // across all cdata of this type.
             cd.init(ct, @ptrCast(ptr_storage));
             cd.push(vm);
         } else vm.pushNil(),
-        .@"struct", .@"union", .array => log.lua.err(vm, error.LuaFromCUnsupportedCtype, "aggregate must be pushed via CData, not luaFromC(Storage)", .{ .type = @tagName(ct.inner) }),
-        else => log.lua.err(vm, error.LuaFromCUnsupportedCtype, "Unsupported C type for Lua conversion", .{ .type = @tagName(ct.inner) }),
+        .@"struct", .@"union", .array => report.lua.err(vm, error.LuaFromCUnsupportedCtype, "aggregate must be pushed via CData, not luaFromC(Storage)", .{ .type = @tagName(ct.inner) }),
+        else => report.lua.err(vm, error.LuaFromCUnsupportedCtype, "Unsupported C type for Lua conversion", .{ .type = @tagName(ct.inner) }),
     }
 }
 
@@ -1243,104 +1374,24 @@ fn luaFromC(arena: std.mem.Allocator, vm: *zlua.Lua, ct: *CType, storage: *const
 //   - Aggregates are rejected; the caller must pass ffi.address_of(...) or a
 //     pointer cdata instead.
 // Use ffi.int_cast / ffi.float_cast / ffi.cdata to obtain the right representation.
-fn inferVarargTypeAndValue(arena: std.mem.Allocator, vm: *zlua.Lua, index: i32) (std.mem.Allocator.Error || error{CFromLuaUnsupportedFfiType})!struct { *c.ffi_type, ?*anyopaque } {
+fn inferVarargTypeAndValue(arena_allocator: std.mem.Allocator, vm: *zlua.Lua, index: i32) (std.mem.Allocator.Error || error{CFromLuaUnsupportedFfiType})!struct { *c.ffi_type, ?*anyopaque } {
     if (!CData.is(vm, index)) return error.CFromLuaUnsupportedFfiType;
 
-    const cd = vm.toUserdata(CData, index) catch |err| log.fatal(err, "Expected CData userdata for vararg", .{});
+    const cd = vm.toUserdata(CData, index) catch |err| report.fatal(err, "Expected CData userdata for vararg", .{});
 
     switch (cd.ctype.inner) {
         .pointer, .null, .func => {
-            var storage = try arena.create(Storage);
-            storage.ptr = @as(*const ?*anyopaque, @ptrCast(@alignCast(cd.value))).*;
+            var storage = try arena_allocator.create(Storage);
+            storage.ptr = @as(*align(1) const ?*anyopaque, @ptrCast(cd.value)).*;
             return .{ &c.ffi_type_pointer, @ptrCast(&storage.ptr) };
         },
         .bool, .int, .float, .@"enum" => {
             // Pass by value with the cdata's exact type (no promotion).
-            const ft = cd.ctype.getFfiType() catch |err| log.fatal(err, "Occured when getting ffi_type for vararg cdata", .{});
+            const ft = cd.ctype.getFfiType() catch |err| report.fatal(err, "Occured when getting ffi_type for vararg cdata", .{});
             return .{ ft, @ptrCast(@constCast(cd.value)) };
         },
         // No array/aggregate-to-pointer decay for varargs; pass address_of or pointer cdata.
         else => return error.CFromLuaUnsupportedFfiType,
-    }
-}
-
-fn pushArgFromC(arena: std.mem.Allocator, vm: *zlua.Lua, ct: *CType, arg_storage: *anyopaque) void {
-    var storage: Storage = undefined;
-    switch (ct.inner) {
-        .int => |i| switch (i) {
-            .char, .schar => storage.sint = @as(*const i8, @ptrCast(@alignCast(arg_storage))).*,
-            .short => storage.sint = @as(*const i16, @ptrCast(@alignCast(arg_storage))).*,
-            .int => storage.sint = @as(*const i32, @ptrCast(@alignCast(arg_storage))).*,
-            .long => storage.sint = @as(*const c_long, @ptrCast(@alignCast(arg_storage))).*,
-            .long_long => storage.i64 = @as(*const i64, @ptrCast(@alignCast(arg_storage))).*,
-            .uchar => storage.uint = @as(*const u8, @ptrCast(arg_storage)).*,
-            .ushort => storage.uint = @as(*const u16, @ptrCast(@alignCast(arg_storage))).*,
-            .uint => storage.uint = @as(*const u32, @ptrCast(@alignCast(arg_storage))).*,
-            .ulong => storage.uint = @as(*const c_ulong, @ptrCast(@alignCast(arg_storage))).*,
-            .ulong_long => storage.u64 = @as(*const u64, @ptrCast(@alignCast(arg_storage))).*,
-            else => {
-                singleton.freeAllPendingCallArenas();
-                log.lua.err(vm, error.FfiCallbackUnsupportedType, "unsupported callback arg int", .{});
-            },
-        },
-        .float => |f| switch (f) {
-            .float => storage.f32 = @as(*const f32, @ptrCast(@alignCast(arg_storage))).*,
-            .double => storage.f64 = @as(*const f64, @ptrCast(@alignCast(arg_storage))).*,
-            .long_double => storage.ld = @as(*const c_longdouble, @ptrCast(@alignCast(arg_storage))).*,
-            else => {},
-        },
-        .bool => storage.uint = if (@as(*const u8, @ptrCast(arg_storage)).* != 0) 1 else 0,
-        .pointer, .null => {
-            const p = @as(*const ?*anyopaque, @ptrCast(@alignCast(arg_storage))).*;
-            storage.ptr = p;
-            var cd: CData = undefined;
-            const ptr_storage = arena.create(?*anyopaque) catch |err| log.fatal(err, "callback pointer arg storage allocation failed", .{});
-            ptr_storage.* = p;
-            cd.init(ct, @ptrCast(ptr_storage));
-            cd.push(vm);
-            return;
-        },
-        .@"struct", .@"union", .array => {
-            const size = ct.sizeOf();
-            const alignment = ct.alignOf();
-
-            const src: [*]const u8 = @ptrCast(arg_storage);
-
-            const buf = allocAligned(arena, alignment, if (size == 0) 1 else size) catch |err| log.fatal(err, "callback aggregate arg allocation failed", .{});
-            if (size > 0) @memcpy(buf[0..size], src[0..size]);
-
-            var cd: CData = undefined;
-            cd.init(ct, buf.ptr);
-            cd.push(vm);
-            return;
-        },
-        // Opaque va_list handle: libffi delivers a pointer value (see getFfiType).
-        // Store the handle itself in arena-backed cdata for the Lua side.
-        .va_list => {
-            const p = @as(*const ?*anyopaque, @ptrCast(@alignCast(arg_storage))).*;
-            const ptr_storage = arena.create(?*anyopaque) catch |err| log.fatal(err, "callback va_list arg storage allocation failed", .{});
-            ptr_storage.* = p;
-            var cd: CData = undefined;
-            cd.init(ct, @ptrCast(ptr_storage));
-            cd.push(vm);
-            return;
-        },
-        else => {
-            singleton.freeAllPendingCallArenas();
-            log.lua.err(vm, error.FfiCallbackUnsupportedType, "unsupported callback arg type", .{ .type = @tagName(ct.inner) });
-        },
-    }
-    luaFromC(arena, vm, ct, &storage);
-}
-
-fn writeReturnToC(arena: std.mem.Allocator, vm: *zlua.Lua, index: i32, ct: *CType, ret: *anyopaque) error{ CFromLuaUnsupportedFfiType, ExpectedInteger, ExpectedNumber, ExpectedString, ExpectedUserdata }!void {
-    const p = cFromLua(arena, vm, index, ct) catch |err| switch (err) {
-        error.CFromLuaUnsupportedFfiType, error.ExpectedInteger, error.ExpectedNumber, error.ExpectedUserdata => |e| return e,
-        error.OutOfMemory => log.fatal(err, "callback return conversion failed", .{}),
-    };
-    if (p) |src| {
-        const size = ct.sizeOf();
-        if (size > 0) @memcpy(@as([*]u8, @ptrCast(ret))[0..size], @as([*]const u8, @ptrCast(src))[0..size]);
     }
 }
 
@@ -1361,44 +1412,55 @@ fn callLuaCallback(cif: [*c]c.ffi_cif, ret: ?*anyopaque, args: [*c]?*anyopaque, 
 
     _ = vm.getIndexRaw(zlua.registry_index, cb.lua_ref);
 
-    var tmp_arena_instance = std.heap.ArenaAllocator.init(singleton.gpa);
-    const tmp = tmp_arena_instance.allocator();
+    var tmp_arena_instance = std.heap.ArenaAllocator.init(cb.ffi.gpa);
+    const tmp_arena_allocator = tmp_arena_instance.allocator();
 
-    singleton.pushPendingCallArena(&tmp_arena_instance);
+    cb.ffi.pushPendingCallArena(&tmp_arena_instance);
 
     for (func.params, 0..) |param, i| {
         const slot = args[i] orelse {
-            singleton.freeAllPendingCallArenas();
-            log.fatal(error.FfiCallbackNullArgSlot, "libffi passed a null argument slot", .{ .index = i });
+            cb.ffi.freeAllPendingCallArenas();
+            report.fatal(error.FfiCallbackNullArgSlot, "libffi passed a null argument slot", .{ .index = i });
         };
-        pushArgFromC(tmp, vm, param.type, slot);
+        cb.ffi.pushArgFromC(tmp_arena_allocator, vm, param.type, slot);
     }
 
     const nret: i32 = if (func.return_type.inner == .void) 0 else 1;
 
     vm.protectedCall(.{ .args = @intCast(func.params.len), .results = nret }) catch {
-        singleton.freeAllPendingCallArenas();
+        cb.ffi.freeAllPendingCallArenas();
         vm.raiseError();
     };
 
     if (func.return_type.inner == .void) {
-        singleton.popPendingCallArena();
+        cb.ffi.popPendingCallArena();
         tmp_arena_instance.deinit();
         return;
     }
 
-    writeReturnToC(tmp, vm, -1, func.return_type, ret.?) catch |err| {
-        singleton.freeAllPendingCallArenas();
-        log.lua.err(vm, err, "Unexpected type for callback return data", .{});
+    writeReturnToC(tmp_arena_allocator, vm, -1, func.return_type, ret.?) catch |err| {
+        cb.ffi.freeAllPendingCallArenas();
+        report.lua.err(vm, err, "Unexpected type for callback return data", .{});
     };
     vm.pop(1);
-    singleton.popPendingCallArena();
+    cb.ffi.popPendingCallArena();
     tmp_arena_instance.deinit();
+}
+
+fn writeReturnToC(arena_allocator: std.mem.Allocator, vm: *zlua.Lua, index: i32, ct: *CType, ret: *anyopaque) error{ CFromLuaUnsupportedFfiType, ExpectedInteger, ExpectedNumber, ExpectedString, ExpectedUserdata }!void {
+    const p = cFromLua(arena_allocator, vm, index, ct) catch |err| switch (err) {
+        error.CFromLuaUnsupportedFfiType, error.ExpectedInteger, error.ExpectedNumber, error.ExpectedUserdata => |e| return e,
+        error.OutOfMemory => report.fatal(err, "callback return conversion failed", .{}),
+    };
+    if (p) |src| {
+        const size = ct.sizeOf();
+        if (size > 0) @memcpy(@as([*]u8, @ptrCast(ret))[0..size], @as([*]const u8, @ptrCast(src))[0..size]);
+    }
 }
 
 fn userdataMetatableIs(vm: *zlua.Lua, index: i32, metatable_name: [:0]const u8) bool {
     vm.getMetatable(index) catch return false;
-    _ = vm.getGlobal("ffi");
+    pushFfiTable(vm);
     _ = vm.getField(-1, metatable_name);
     const ok = vm.typeOf(-1) == .table and vm.equalRaw(-1, -3);
     vm.pop(3);
@@ -2117,7 +2179,7 @@ const CType = struct {
         const retained = @constCast(self).retain();
         const userdata = vm.newUserdata(*@This(), 0);
         userdata.* = retained;
-        _ = vm.getGlobal("ffi");
+        pushFfiTable(vm);
         _ = vm.getField(TOP_OF_STACK, "CType");
         vm.remove(FFITABLE_NPOS);
         vm.setMetatable(CTYPE_NPOS);
@@ -2288,7 +2350,7 @@ const CData = struct {
         _ = self.ctype.retain();
         const userdata = vm.newUserdata(@This(), 0);
         userdata.* = self;
-        _ = vm.getGlobal("ffi");
+        pushFfiTable(vm);
         _ = vm.getField(TOP_OF_STACK, "CData");
         vm.remove(FFITABLE_NPOS);
         vm.setMetatable(CDATA_NPOS);
@@ -2310,11 +2372,11 @@ const CData = struct {
             .ulong => storage.uint = @as(*align(1) const c_ulong, @ptrCast(ptr)).*,
             .long_long => storage.sint = @as(*align(1) const i64, @ptrCast(ptr)).*,
             .ulong_long => storage.uint = @as(*align(1) const u64, @ptrCast(ptr)).*,
-            else => log.lua.err(vm, error.LuaFromCDataUnsupportedFfiType, "Unsupported integer element type", .{}),
+            else => report.lua.err(vm, error.LuaFromCDataUnsupportedFfiType, "Unsupported integer element type", .{}),
         }
     }
 
-    fn unwrap(self: @This(), arena: std.mem.Allocator, vm: *zlua.Lua) void {
+    fn unwrap(self: @This(), arena_allocator: std.mem.Allocator, vm: *zlua.Lua) void {
         const ptr: [*]u8 = @ptrCast(@constCast(self.value));
         var storage: Storage = undefined;
         var ct = self.ctype;
@@ -2325,32 +2387,32 @@ const CData = struct {
                 .float => storage.f32 = @as(*align(1) const f32, @ptrCast(ptr)).*,
                 .double => storage.f64 = @as(*align(1) const f64, @ptrCast(ptr)).*,
                 .long_double => storage.ld = @as(*align(1) const c_longdouble, @ptrCast(ptr)).*,
-                else => log.lua.err(vm, error.LuaFromCDataUnsupportedFfiType, "Unsupported float element type", .{}),
+                else => report.lua.err(vm, error.LuaFromCDataUnsupportedFfiType, "Unsupported float element type", .{}),
             },
             .pointer, .null => {
                 storage.ptr = @as(*align(1) const ?*anyopaque, @ptrCast(ptr)).*;
-                if (storage.ptr != null) log.lua.err(vm, error.LuaFromCDataUnsupportedFfiType, "Unsupported element type", .{ .type = @tagName(self.ctype.inner) });
+                if (storage.ptr != null) report.lua.err(vm, error.LuaFromCDataUnsupportedFfiType, "Unsupported element type", .{ .type = @tagName(self.ctype.inner) });
             },
             .@"enum" => |e| {
                 unwrapIntegerCase(vm, &e.tag.inner.int, &storage, ptr);
                 ct = e.tag;
             },
-            else => log.lua.err(vm, error.LuaFromCDataUnsupportedFfiType, "Unsupported element type", .{ .type = @tagName(self.ctype.inner) }),
+            else => report.lua.err(vm, error.LuaFromCDataUnsupportedFfiType, "Unsupported element type", .{ .type = @tagName(self.ctype.inner) }),
         }
-        luaFromC(arena, vm, ct, &storage);
+        luaFromC(arena_allocator, vm, ct, &storage);
     }
 
     fn setIntegerCase(vm: *zlua.Lua, value_index: i32, int: *const aro.TypeStore.Type.Int, ptr: [*]u8) void {
         const n: i64 = blk: {
             if (vm.toInteger(value_index)) |v| break :blk v else |_| {}
             if (CData.is(vm, value_index)) {
-                const src = vm.toUserdata(CData, value_index) catch |err| log.fatal(err, "Expected CData for integer write", .{});
+                const src = vm.toUserdata(CData, value_index) catch |err| report.fatal(err, "Expected CData for integer write", .{});
                 const src_ptr: [*]const u8 = @ptrCast(src.value);
                 const src_int: aro.TypeStore.Type.Int = switch (src.ctype.inner) {
                     .int => |i| i,
                     .@"enum" => |e| e.tag.inner.int,
                     .bool => break :blk if (src_ptr[0] != 0) @as(i64, 1) else 0,
-                    else => log.lua.err(vm, error.CDataSetUnsupportedFfiType, "Only integer/enum/bool cdata can be assigned to an integer field", .{}),
+                    else => report.lua.err(vm, error.CDataSetUnsupportedFfiType, "Only integer/enum/bool cdata can be assigned to an integer field", .{}),
                 };
                 break :blk switch (src_int) {
                     .char, .schar => @as(i64, @as(*align(1) const i8, @ptrCast(src_ptr)).*),
@@ -2363,10 +2425,10 @@ const CData = struct {
                     .ulong => @as(i64, @intCast(@as(*align(1) const c_ulong, @ptrCast(src_ptr)).*)),
                     .long_long => @as(*align(1) const i64, @ptrCast(src_ptr)).*,
                     .ulong_long => @as(i64, @bitCast(@as(*align(1) const u64, @ptrCast(src_ptr)).*)),
-                    else => log.lua.err(vm, error.CDataSetUnsupportedFfiType, "Unsupported source integer type for integer field write", .{}),
+                    else => report.lua.err(vm, error.CDataSetUnsupportedFfiType, "Unsupported source integer type for integer field write", .{}),
                 };
             }
-            log.lua.err(vm, error.ExpectedInteger, "Expected integer value", .{});
+            report.lua.err(vm, error.ExpectedInteger, "Expected integer value", .{});
         };
         const bits: u64 = @bitCast(n);
         switch (int.*) {
@@ -2380,7 +2442,7 @@ const CData = struct {
             .ulong => @as(*align(1) c_ulong, @ptrCast(ptr)).* = @truncate(bits),
             .long_long => @as(*align(1) i64, @ptrCast(ptr)).* = n,
             .ulong_long => @as(*align(1) u64, @ptrCast(ptr)).* = bits,
-            else => log.lua.err(vm, error.CDataSetUnsupportedFfiType, "Unsupported integer element type", .{}),
+            else => report.lua.err(vm, error.CDataSetUnsupportedFfiType, "Unsupported integer element type", .{}),
         }
     }
 
@@ -2405,7 +2467,7 @@ const CData = struct {
                         },
                         .userdata => {
                             if (CData.is(vm, value_index)) {
-                                const src = vm.toUserdata(CData, value_index) catch |err| log.fatal(err, "Expected CData for bool write", .{});
+                                const src = vm.toUserdata(CData, value_index) catch |err| report.fatal(err, "Expected CData for bool write", .{});
                                 const src_ptr: [*]const u8 = @ptrCast(src.value);
                                 break :blk switch (src.ctype.inner) {
                                     .bool => if (src_ptr[0] != 0) @as(u8, 1) else 0,
@@ -2420,14 +2482,14 @@ const CData = struct {
                                         .ulong => if (@as(*align(1) const c_ulong, @ptrCast(src_ptr)).* != 0) @as(u8, 1) else 0,
                                         .long_long => if (@as(*align(1) const i64, @ptrCast(src_ptr)).* != 0) @as(u8, 1) else 0,
                                         .ulong_long => if (@as(*align(1) const u64, @ptrCast(src_ptr)).* != 0) @as(u8, 1) else 0,
-                                        else => log.lua.err(vm, error.CDataSetUnsupportedFfiType, "Unsupported integer type for bool field write", .{}),
+                                        else => report.lua.err(vm, error.CDataSetUnsupportedFfiType, "Unsupported integer type for bool field write", .{}),
                                     },
-                                    else => log.lua.err(vm, error.CDataSetUnsupportedFfiType, "Only bool or integer cdata can be assigned to a bool field", .{ .type = @tagName(src.ctype.inner) }),
+                                    else => report.lua.err(vm, error.CDataSetUnsupportedFfiType, "Only bool or integer cdata can be assigned to a bool field", .{ .type = @tagName(src.ctype.inner) }),
                                 };
                             }
-                            log.lua.err(vm, error.CDataSetUnsupportedFfiType, "Only boolean, number, or bool/integer cdata supported as bool value", .{});
+                            report.lua.err(vm, error.CDataSetUnsupportedFfiType, "Only boolean, number, or bool/integer cdata supported as bool value", .{});
                         },
-                        else => log.lua.err(vm, error.CDataSetUnsupportedFfiType, "Only boolean, number, or bool/integer cdata supported as bool value", .{}),
+                        else => report.lua.err(vm, error.CDataSetUnsupportedFfiType, "Only boolean, number, or bool/integer cdata supported as bool value", .{}),
                     }
                 };
                 @as(*u8, @ptrCast(ptr)).* = bit;
@@ -2438,14 +2500,14 @@ const CData = struct {
                 const n: f64 = blk: {
                     if (vm.toNumber(value_index)) |v| break :blk v else |_| {}
                     if (CData.is(vm, value_index)) {
-                        const src = vm.toUserdata(CData, value_index) catch |err| log.fatal(err, "Expected CData for float write", .{});
+                        const src = vm.toUserdata(CData, value_index) catch |err| report.fatal(err, "Expected CData for float write", .{});
                         const src_ptr: [*]const u8 = @ptrCast(src.value);
                         break :blk switch (src.ctype.inner) {
                             .float => |sf| switch (sf) {
                                 .float => @as(f64, @as(*align(1) const f32, @ptrCast(src_ptr)).*),
                                 .double => @as(*align(1) const f64, @ptrCast(src_ptr)).*,
                                 .long_double => @floatCast(@as(*align(1) const c_longdouble, @ptrCast(src_ptr)).*),
-                                else => log.lua.err(vm, error.CDataSetUnsupportedFfiType, "Unsupported source float type for float field write", .{}),
+                                else => report.lua.err(vm, error.CDataSetUnsupportedFfiType, "Unsupported source float type for float field write", .{}),
                             },
                             .int => |si| switch (si) {
                                 .char, .schar => @floatFromInt(@as(*align(1) const i8, @ptrCast(src_ptr)).*),
@@ -2458,18 +2520,18 @@ const CData = struct {
                                 .ulong => @floatFromInt(@as(*align(1) const c_ulong, @ptrCast(src_ptr)).*),
                                 .long_long => @floatFromInt(@as(*align(1) const i64, @ptrCast(src_ptr)).*),
                                 .ulong_long => @floatFromInt(@as(*align(1) const u64, @ptrCast(src_ptr)).*),
-                                else => log.lua.err(vm, error.CDataSetUnsupportedFfiType, "Unsupported source integer type for float field write", .{}),
+                                else => report.lua.err(vm, error.CDataSetUnsupportedFfiType, "Unsupported source integer type for float field write", .{}),
                             },
-                            else => log.lua.err(vm, error.CDataSetUnsupportedFfiType, "Only float or integer cdata can be assigned to a float field", .{ .type = @tagName(src.ctype.inner) }),
+                            else => report.lua.err(vm, error.CDataSetUnsupportedFfiType, "Only float or integer cdata can be assigned to a float field", .{ .type = @tagName(src.ctype.inner) }),
                         };
                     }
-                    log.lua.err(vm, error.ExpectedNumber, "Expected number value", .{});
+                    report.lua.err(vm, error.ExpectedNumber, "Expected number value", .{});
                 };
                 switch (f) {
                     .float => @as(*align(1) f32, @ptrCast(ptr)).* = @floatCast(n),
                     .double => @as(*align(1) f64, @ptrCast(ptr)).* = n,
                     .long_double => @as(*align(1) c_longdouble, @ptrCast(ptr)).* = @floatCast(n),
-                    else => log.lua.err(vm, error.CDataSetUnsupportedFfiType, "Unsupported float element type", .{}),
+                    else => report.lua.err(vm, error.CDataSetUnsupportedFfiType, "Unsupported float element type", .{}),
                 }
             },
             .pointer, .null => {
@@ -2478,30 +2540,30 @@ const CData = struct {
                     // silently treating Lua nil as a null pointer.
                     .light_userdata => @as(*align(1) ?*anyopaque, @ptrCast(ptr)).* = @ptrCast(@constCast(vm.toPointer(value_index))),
                     .string => {
-                        const s = vm.toString(value_index) catch |err| log.fatal(err, "Expected string value for pointer write", .{});
+                        const s = vm.toString(value_index) catch |err| report.fatal(err, "Expected string value for pointer write", .{});
                         @as(*align(1) ?*anyopaque, @ptrCast(ptr)).* = @ptrCast(@constCast(s.ptr));
                     },
                     .userdata => if (@This().is(vm, value_index)) {
-                        const src = vm.toUserdata(@This(), value_index) catch |err| log.fatal(err, "Expected CData for pointer write", .{});
+                        const src = vm.toUserdata(@This(), value_index) catch |err| report.fatal(err, "Expected CData for pointer write", .{});
                         // No array/aggregate-to-pointer decay; use address_of or pointer cdata.
                         const p: ?*anyopaque = switch (src.ctype.inner) {
                             .pointer, .null, .func => @as(*align(1) const ?*anyopaque, @ptrCast(src.value)).*,
-                            else => log.lua.err(vm, error.CDataSetUnsupportedFfiType, "pointer store expects a pointer, null, or function cdata; use ffi.address_of for arrays/aggregates", .{ .type = @tagName(src.ctype.inner) }),
+                            else => report.lua.err(vm, error.CDataSetUnsupportedFfiType, "pointer store expects a pointer, null, or function cdata; use ffi.address_of for arrays/aggregates", .{ .type = @tagName(src.ctype.inner) }),
                         };
                         @as(*align(1) ?*anyopaque, @ptrCast(ptr)).* = p;
-                    } else log.lua.err(vm, error.CDataSetUnsupportedFfiType, "Only lightuserdata or pointer/null/func cdata supported as pointer value (use ffi.NULL for null)", .{}),
-                    else => log.lua.err(vm, error.CDataSetUnsupportedFfiType, "Only lightuserdata or pointer/null/func cdata supported as pointer value (use ffi.NULL for null)", .{}),
+                    } else report.lua.err(vm, error.CDataSetUnsupportedFfiType, "Only lightuserdata or pointer/null/func cdata supported as pointer value (use ffi.NULL for null)", .{}),
+                    else => report.lua.err(vm, error.CDataSetUnsupportedFfiType, "Only lightuserdata or pointer/null/func cdata supported as pointer value (use ffi.NULL for null)", .{}),
                 }
             },
             .@"struct", .@"union", .array, .vector => {
-                if (!@This().is(vm, value_index)) log.lua.err(vm, error.CDataSetUnsupportedFfiType, "aggregate / vector write expects cdata (use ffi.arr_splat / ffi.vec_splat / ffi.struct_splat / ffi.union_splat to allocate a filled value)", .{});
-                const src = vm.toUserdata(@This(), value_index) catch |err| log.fatal(err, "Expected CData for aggregate/vector write", .{});
+                if (!@This().is(vm, value_index)) report.lua.err(vm, error.CDataSetUnsupportedFfiType, "aggregate / vector write expects cdata (use ffi.arr_splat / ffi.vec_splat / ffi.struct_splat / ffi.union_splat to allocate a filled value)", .{});
+                const src = vm.toUserdata(@This(), value_index) catch |err| report.fatal(err, "Expected CData for aggregate/vector write", .{});
                 const sz = self.ctype.sizeOf();
                 const src_bytes: [*]const u8 = @ptrCast(src.value);
                 @memcpy(ptr[0..sz], src_bytes[0..sz]);
             },
             .@"enum" => |e| setIntegerCase(vm, value_index, &e.tag.inner.int, ptr),
-            else => log.lua.err(vm, error.CDataSetUnsupportedFfiType, "Unsupported element type", .{ .type = @tagName(self.ctype.inner) }),
+            else => report.lua.err(vm, error.CDataSetUnsupportedFfiType, "Unsupported element type", .{ .type = @tagName(self.ctype.inner) }),
         }
     }
 };
@@ -2714,8 +2776,7 @@ const CNamespace = struct {
 // `callbacks` owns libffi closures; `orphan_ctypes` holds type nodes that are
 // not reachable from any namespace (e.g. pointer types created by address_of).
 const Ffi = struct {
-    arena_instance: *std.heap.ArenaAllocator,
-    arena: std.mem.Allocator,
+    arena: std.heap.ArenaAllocator,
     gpa: std.mem.Allocator,
     io: std.Io,
     environ: *const std.process.Environ,
@@ -2743,7 +2804,7 @@ const Ffi = struct {
     };
 
     fn pushPendingCallArena(self: *@This(), arena: *std.heap.ArenaAllocator) void {
-        self.pending_call_arenas.append(self.gpa, arena) catch |err| log.fatal(err, "pending_call_arenas append failed", .{});
+        self.pending_call_arenas.append(self.gpa, arena) catch |err| report.fatal(err, "pending_call_arenas append failed", .{});
     }
 
     fn popPendingCallArena(self: *@This()) void {
@@ -2751,15 +2812,11 @@ const Ffi = struct {
     }
 
     fn freeAllPendingCallArenas(self: *@This()) void {
-        while (self.pending_call_arenas.items.len > 0) {
-            const arena = self.pending_call_arenas.pop().?;
-            arena.deinit();
-        }
+        while (self.pending_call_arenas.items.len > 0) self.pending_call_arenas.pop().?.deinit();
     }
 
-    pub fn init(self: *@This(), arena_instance: *std.heap.ArenaAllocator, gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ) void {
-        self.arena_instance = arena_instance;
-        self.arena = self.arena_instance.allocator();
+    pub fn init(self: *@This(), gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ) void {
+        self.arena = .init(std.heap.page_allocator);
         self.gpa = gpa;
         self.io = io;
         self.environ = environ;
@@ -2778,23 +2835,24 @@ const Ffi = struct {
 
         self.end_implicit_defs = blk: {
             var diag: aro.Diagnostics = .{ .output = .ignore };
+            const arena_allocator = self.arena.allocator();
             var comp = aro.Compilation.init(.{
                 .gpa = self.gpa,
-                .arena = self.arena,
+                .arena = arena_allocator,
                 .io = self.io,
                 .diagnostics = &diag,
                 .environ_map = null,
-            }) catch |err| log.fatal(err, "Occured when initializing a compilation unit to compute end of implicit definitions", .{});
+            }) catch |err| report.fatal(err, "Occured when initializing a compilation unit to compute end of implicit definitions", .{});
             defer comp.deinit();
             configureAroCompilation(&comp);
-            comp.type_store.initNamedTypes(&comp) catch |err| log.fatal(err, "Occured when initializing aro named types", .{});
-            const dummy_source = self.gpa.dupeSentinel(u8, "", 0) catch |err| log.fatal(err, "Occured when duping an empty string to compute end of implicit definitions", .{});
-            const src = comp.addSourceFromOwnedBuffer("<dummy>", dummy_source, .user) catch |err| log.fatal(err, "Occured when adding C source to compute end of implicit definitions", .{});
-            var pp = aro.Preprocessor.init(&comp, .{ .base_file = src.id }) catch |err| log.fatal(err, "Occured when initializing preprocessor to compute end of implicit definitions", .{});
+            comp.type_store.initNamedTypes(&comp) catch |err| report.fatal(err, "Occured when initializing aro named types", .{});
+            const dummy_source = self.gpa.dupeSentinel(u8, "", 0) catch |err| report.fatal(err, "Occured when duping an empty string to compute end of implicit definitions", .{});
+            const src = comp.addSourceFromOwnedBuffer("<dummy>", dummy_source, .user) catch |err| report.fatal(err, "Occured when adding C source to compute end of implicit definitions", .{});
+            var pp = aro.Preprocessor.init(&comp, .{ .base_file = src.id }) catch |err| report.fatal(err, "Occured when initializing preprocessor to compute end of implicit definitions", .{});
             defer pp.deinit();
-            const eof = pp.preprocess(src) catch |err| log.fatal(err, "Occured when preprocessing C source to compute end of implicit definitions", .{});
-            pp.addToken(eof) catch |err| log.fatal(err, "Occured when adding EOF token to compute end of implicit definitions", .{});
-            var c_tree = pp.parse() catch |err| log.fatal(err, "Occured when parsing C into an AST to compute end of implicit definitions", .{});
+            const eof = pp.preprocess(src) catch |err| report.fatal(err, "Occured when preprocessing C source to compute end of implicit definitions", .{});
+            pp.addToken(eof) catch |err| report.fatal(err, "Occured when adding EOF token to compute end of implicit definitions", .{});
+            var c_tree = pp.parse() catch |err| report.fatal(err, "Occured when parsing C into an AST to compute end of implicit definitions", .{});
             defer c_tree.deinit();
             break :blk c_tree.root_decls.items.len;
         };
@@ -2833,6 +2891,7 @@ const Ffi = struct {
             entry.value_ptr.deinit();
         }
         self.index.deinit();
+        self.arena.deinit();
         self.pending_call_arenas.deinit(self.gpa);
     }
 
@@ -2895,6 +2954,7 @@ const Ffi = struct {
         Fn.push(vm, "abi", zlua.wrap(ffi.abi));
         Fn.push(vm, "address_of", zlua.wrap(ffi.address_of));
         Fn.push(vm, "call", zlua.wrap(ffi.call));
+        Fn.push(vm, "errno", zlua.wrap(ffi.errno));
         Fn.push(vm, "int_cast", zlua.wrap(ffi.int_cast));
         Fn.push(vm, "enum_from_int", zlua.wrap(ffi.enum_from_int));
         Fn.push(vm, "int_from_enum", zlua.wrap(ffi.int_from_enum));
@@ -3017,9 +3077,10 @@ const Ffi = struct {
         // Built while the ffi table is still on the stack: CData.push uses
         // getGlobal("ffi"), which is not published yet, so set the CData
         // metatable from the in-construction table instead.
+        const arena_allocator = self.arena.allocator();
         {
             const ct = self.ensureVoidPtrCType();
-            const ptr_storage = self.arena.create(?*anyopaque) catch |err| log.fatal(err, "alloc ffi.NULL storage", .{});
+            const ptr_storage = arena_allocator.create(?*anyopaque) catch |err| report.fatal(err, "alloc ffi.NULL storage", .{});
             ptr_storage.* = null;
             _ = ct.retain();
             const userdata = vm.newUserdata(CData, 0);
@@ -3040,31 +3101,55 @@ const Ffi = struct {
         _ = vm.getField(TABLE, "Index");
         vm.setMetatable(TABLE);
         vm.setField(TABLE, "C");
-        vm.setGlobal("ffi");
+
+        // Publish under mana.ffi (create mana table if needed).
+        // The ffi root table is still on the stack (same as the old setGlobal("ffi")).
+        {
+            _ = vm.getGlobal("mana");
+            if (vm.typeOf(-1) != .table) {
+                vm.pop(1);
+                vm.newTable();
+            }
+            // stack: ... ffi_root, mana
+            vm.pushValue(-2);
+            vm.setField(-2, "ffi");
+            vm.setGlobal("mana");
+            // pop the original ffi root (mirrors previous setGlobal behaviour)
+            vm.pop(1);
+        }
     }
 
     pub fn setRunGlobals(self: @This(), vm: *zlua.Lua, run_wrong_context_fn: zlua.CFn) void {
-        _ = self;
-        const FFITABLE_NPOS = -2;
-        _ = vm.getGlobal("ffi");
-        // load and bind mutate process-wide dynlib state; restricted to build context.
-        vm.pushFunction(run_wrong_context_fn);
-        vm.setField(FFITABLE_NPOS, "load");
-        vm.pushFunction(run_wrong_context_fn);
-        vm.setField(FFITABLE_NPOS, "bind");
-        vm.pop(1);
+        _ = .{ self, vm, run_wrong_context_fn };
     }
 
-    pub fn ctype(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn ctype(self: *@This(), vm: *zlua.Lua) i32 {
         const NAMESPACE = 1;
         const TYPE_STR = 2;
-        if (vm.typeOf(NAMESPACE) != .string) log.lua.err(vm, error.FfiCtypeNamespaceExpectedString, "Namespace argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(NAMESPACE) });
-        if (vm.typeOf(TYPE_STR) != .string) log.lua.err(vm, error.FfiCtypeExpectedString, "ctype argument should be a string", .{ .lua_type = vm.typeOf(TYPE_STR) });
-        const ns = vm.toString(NAMESPACE) catch |err| log.fatal(err, "Occured when reading namespace argument from main Lua VM stack", .{});
-        const type_str = vm.toString(TYPE_STR) catch |err| log.fatal(err, "Occured when reading ctype type string from main Lua VM stack", .{});
+        if (vm.typeOf(NAMESPACE) != .string) report.lua.err(vm, error.FfiCtypeNamespaceExpectedString, "Namespace argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(NAMESPACE) });
+        if (vm.typeOf(TYPE_STR) != .string) report.lua.err(vm, error.FfiCtypeExpectedString, "ctype argument should be a string", .{ .lua_type = vm.typeOf(TYPE_STR) });
+        const ns = vm.toString(NAMESPACE) catch |err| report.fatal(err, "Occured when reading namespace argument from main Lua VM stack", .{});
+        // Canonicalise so "int *", "int*", and " int  * " share one cache entry.
+        // Result is a temporary slice (stack buffer or gpa scratch); the defs
+        // intern path dupes it into a long-lived key when caching.
+        const type_str_raw = vm.toString(TYPE_STR) catch |err| report.fatal(err, "Occured when reading ctype type string from main Lua VM stack", .{});
+        var norm_buf: [512]u8 = undefined;
+        var norm_heap: ?[]u8 = null;
+        defer if (norm_heap) |h| self.gpa.free(h);
+        const type_str: []const u8 = blk: {
+            if (type_str_raw.len <= norm_buf.len) {
+                break :blk normalizeCTypeString(type_str_raw, &norm_buf);
+            }
+            const heap_buf = self.gpa.alloc(u8, type_str_raw.len) catch |err| report.fatal(err, "Occured when allocating ctype normalise buffer", .{});
+            norm_heap = heap_buf;
+            break :blk normalizeCTypeString(type_str_raw, heap_buf);
+        };
+        if (type_str.len == 0) report.lua.err(vm, error.FfiCtypeExpectedString, "ctype argument should be a non-empty type string", .{});
 
-        if (!self.index.contains(ns)) log.lua.err(vm, error.FfiCdefUnknownNamespace, "This namespace does not exist", .{ .key = ns });
+        if (!self.index.contains(ns)) report.lua.err(vm, error.FfiCdefUnknownNamespace, "This namespace does not exist", .{ .key = ns });
 
+        // Fast path: type already resolved in this namespace (from cdef or a prior ctype).
+        // Avoids re-running the Aro frontend for repeated lookups of the same string.
         if (self.index.getPtr(ns).?.defs.get(type_str)) |existing| {
             existing.push(vm);
             return 1;
@@ -3073,9 +3158,9 @@ const Ffi = struct {
         // First-class va_list: allow ffi.ctype(ns, "va_list") / "__builtin_va_list"
         // without requiring a prior #include <stdarg.h> in the namespace.
         if (isVaListTypeName(type_str)) {
-            const ct = self.gpa.create(CType) catch |err| log.fatal(err, "Occured when allocating va_list CType", .{});
+            const ct = self.gpa.create(CType) catch |err| report.fatal(err, "Occured when allocating va_list CType", .{});
             // Cache under the requested name so subsequent lookups hit defs.
-            const name = self.gpa.dupe(u8, type_str) catch |err| log.fatal(err, "Occured when duping va_list type name", .{});
+            const name = self.gpa.dupe(u8, type_str) catch |err| report.fatal(err, "Occured when duping va_list type name", .{});
             ct.* = .{
                 .gpa = self.gpa,
                 .inner = .va_list,
@@ -3085,7 +3170,7 @@ const Ffi = struct {
                 .display_name = name,
                 .display_name_owned = false,
             };
-            self.index.getPtr(ns).?.defs.put(name, ct) catch |err| log.fatal(err, "Occured when caching va_list CType", .{});
+            self.index.getPtr(ns).?.defs.put(name, ct) catch |err| report.fatal(err, "Occured when caching va_list CType", .{});
             ct.push(vm);
             ct.release();
             return 1;
@@ -3108,53 +3193,54 @@ const Ffi = struct {
         // (e.g. "void (*)(va_list)") parse without a prior user typedef.
         const prior = self.index.getPtr(ns).?.cdef_sources.items;
         const source = if (std.mem.eql(u8, type_str, "void"))
-            std.fmt.allocPrint(self.gpa, "{s}{s}\ntypedef void __" ++ build.name ++ "_ffi_ctype;\n", .{ va_list_c_preamble, prior }) catch |err| log.fatal(err, "Occured when formatting ctype source", .{})
+            std.fmt.allocPrint(self.gpa, "{s}{s}\ntypedef void __" ++ build.name ++ "_ffi_ctype;\n", .{ va_list_c_preamble, prior }) catch |err| report.fatal(err, "Occured when formatting ctype source", .{})
         else if (incompleteArrayDeclarator(type_str)) |parts|
-            std.fmt.allocPrint(self.gpa, "{s}{s}\ntypedef {s} __" ++ build.name ++ "_ffi_ctype{s};\n", .{ va_list_c_preamble, prior, parts.base, parts.dims }) catch |err| log.fatal(err, "Occured when formatting incomplete-array ctype source", .{})
+            std.fmt.allocPrint(self.gpa, "{s}{s}\ntypedef {s} __" ++ build.name ++ "_ffi_ctype{s};\n", .{ va_list_c_preamble, prior, parts.base, parts.dims }) catch |err| report.fatal(err, "Occured when formatting incomplete-array ctype source", .{})
         else if (std.mem.indexOfScalar(u8, type_str, '[') != null or std.mem.indexOfScalar(u8, type_str, '(') != null)
-            std.fmt.allocPrint(self.gpa, "{s}{s}\ntypedef __typeof__( ({s}){{0}} ) __" ++ build.name ++ "_ffi_ctype;\n", .{ va_list_c_preamble, prior, type_str }) catch |err| log.fatal(err, "Occured when formatting ctype source", .{})
+            std.fmt.allocPrint(self.gpa, "{s}{s}\ntypedef __typeof__( ({s}){{0}} ) __" ++ build.name ++ "_ffi_ctype;\n", .{ va_list_c_preamble, prior, type_str }) catch |err| report.fatal(err, "Occured when formatting ctype source", .{})
         else
-            std.fmt.allocPrint(self.gpa, "{s}{s}\ntypedef {s} __" ++ build.name ++ "_ffi_ctype;\n", .{ va_list_c_preamble, prior, type_str }) catch |err| log.fatal(err, "Occured when formatting ctype source", .{});
+            std.fmt.allocPrint(self.gpa, "{s}{s}\ntypedef {s} __" ++ build.name ++ "_ffi_ctype;\n", .{ va_list_c_preamble, prior, type_str }) catch |err| report.fatal(err, "Occured when formatting ctype source", .{});
         defer self.gpa.free(source);
 
-        const owned = self.gpa.dupeSentinel(u8, source, 0) catch |err| log.fatal(err, "Occured when duping the ctype source", .{});
+        const owned = self.gpa.dupeSentinel(u8, source, 0) catch |err| report.fatal(err, "Occured when duping the ctype source", .{});
+        const arena_allocator = self.arena.allocator();
         var diag: aro.Diagnostics = .{
             .output = .{
                 .to_list = .{
                     .messages = .empty,
-                    .arena = self.arena_instance.*,
+                    .arena = self.arena,
                 },
             },
         };
 
-        var environ_map = self.environ.createMap(self.gpa) catch |err| log.fatal(err, "Occured when creating Environ Map", .{});
+        var environ_map = self.environ.createMap(self.gpa) catch |err| report.fatal(err, "Occured when creating Environ Map", .{});
         defer environ_map.deinit();
 
         var comp = aro.Compilation.init(.{
             .gpa = self.gpa,
-            .arena = self.arena,
+            .arena = arena_allocator,
             .io = self.io,
             .diagnostics = &diag,
             .environ_map = &environ_map,
-        }) catch |err| log.fatal(err, "Occured when initializing a compilation unit for ctype", .{});
+        }) catch |err| report.fatal(err, "Occured when initializing a compilation unit for ctype", .{});
         defer comp.deinit();
         configureAroCompilation(&comp);
-        comp.type_store.initNamedTypes(&comp) catch |err| log.fatal(err, "Occured when initializing aro named types", .{});
+        comp.type_store.initNamedTypes(&comp) catch |err| report.fatal(err, "Occured when initializing aro named types", .{});
 
-        const src = comp.addSourceFromOwnedBuffer("<ffi.ctype>", owned, .user) catch |err| log.fatal(err, "Occured when adding C source for ctype", .{});
+        const src = comp.addSourceFromOwnedBuffer("<ffi.ctype>", owned, .user) catch |err| report.fatal(err, "Occured when adding C source for ctype", .{});
 
-        var pp = aro.Preprocessor.init(&comp, .{ .base_file = src.id }) catch |err| log.fatal(err, "Occured when initializing preprocessor for ctype", .{});
+        var pp = aro.Preprocessor.init(&comp, .{ .base_file = src.id }) catch |err| report.fatal(err, "Occured when initializing preprocessor for ctype", .{});
         defer pp.deinit();
 
-        const eof = pp.preprocess(src) catch |err| log.fatal(err, "Occured when preprocessing C source for ctype", .{});
-        pp.addToken(eof) catch |err| log.fatal(err, "Occured when adding EOF token for ctype", .{});
+        const eof = pp.preprocess(src) catch |err| report.fatal(err, "Occured when preprocessing C source for ctype", .{});
+        pp.addToken(eof) catch |err| report.fatal(err, "Occured when adding EOF token for ctype", .{});
 
         var c_tree = pp.parse() catch |err| {
             pp.deinit();
             comp.deinit();
             environ_map.deinit();
             self.gpa.free(source);
-            log.lua.err(vm, err, "Occured when parsing C into an AST for ctype", .{});
+            report.lua.err(vm, err, "Occured when parsing C into an AST for ctype", .{});
         };
         defer c_tree.deinit();
 
@@ -3162,22 +3248,22 @@ const Ffi = struct {
             const messages = comp.diagnostics.output.to_list.messages.items;
             for (messages) |*msg| {
                 if (msg.location) |*loc| {
-                    loc.path = self.arena.dupe(u8, loc.path) catch |err| log.fatal(err, "Occured when duplicating diagnostic path", .{});
-                    loc.line = self.arena.dupe(u8, loc.line) catch |err| log.fatal(err, "Occured when duplicating diagnostic line", .{});
+                    loc.path = arena_allocator.dupe(u8, loc.path) catch |err| report.fatal(err, "Occured when duplicating diagnostic path", .{});
+                    loc.line = arena_allocator.dupe(u8, loc.line) catch |err| report.fatal(err, "Occured when duplicating diagnostic line", .{});
                 }
             }
             // Prefer actionable Lua error over opaque compiler dump; aro diagnostics secondary.
-            // Allocate suggestions on the Ffi arena: log.lua.err does not return, so a GPA
+            // Allocate suggestions on the Ffi arena: report.lua.err does not return, so a GPA
             // allocation here would leak under SafeAllocator (tests).
             const ns_ptr = self.index.getPtr(ns).?;
             const needle = extractTypeNeedle(type_str);
-            const suggestions = suggestSimilarNames(self.arena, &ns_ptr.defs, needle, 5);
+            const suggestions = suggestSimilarNames(arena_allocator, &ns_ptr.defs, needle, 5);
             c_tree.deinit();
             pp.deinit();
             comp.deinit();
             environ_map.deinit();
             self.gpa.free(source);
-            log.lua.err(vm, error.FfiCtypeCompilationFailed, "unknown type in namespace; did you mean one of the suggestions?", .{
+            report.lua.err(vm, error.FfiCtypeCompilationFailed, "unknown type in namespace; did you mean one of the suggestions?", .{
                 .namespace = ns,
                 .type = type_str,
                 .did_you_mean = suggestions,
@@ -3190,20 +3276,29 @@ const Ffi = struct {
                 .typedef => |td| {
                     const name = c_tree.tokSlice(td.name_tok);
                     if (std.mem.eql(u8, name, "__" ++ build.name ++ "_ffi_ctype")) {
-                        var ct = self.arena.create(CType) catch |err| log.fatal(err, "Occured when allocating to translate ctype qualtype", .{ .type = type_str });
-                        ct.init(self.arena, td.qt, &comp, &c_tree) catch |err| log.fatal(err, "Occured when translating ctype qualtype", .{ .type = type_str });
-                        // Prefer the requested type string when it is a simple
-                        // identifier (typedef name / tag).  Arena-backed; not
-                        // freed individually (arena lifetime).
-                        if (isSimpleTypeIdentifier(type_str)) {
-                            const dn = self.arena.dupe(u8, type_str) catch null;
-                            if (dn) |d| {
-                                ct.display_name = d;
-                                ct.display_name_owned = false;
-                            }
+                        // Allocate on gpa (same as cdef) and intern into the namespace
+                        // defs map so subsequent ctype(ns, type_str) hits the fast path
+                        // instead of re-running Aro.  Nested child nodes created by
+                        // initInner are also gpa-backed and force-freed with this root
+                        // via CNamespace.deinit -> forceFree.
+                        var ct = self.gpa.create(CType) catch |err| report.fatal(err, "Occured when allocating to translate ctype qualtype", .{ .type = type_str });
+                        ct.init(self.gpa, td.qt, &comp, &c_tree) catch |err| report.fatal(err, "Occured when translating ctype qualtype", .{ .type = type_str });
+                        // Intern under the exact (trimmed) request string so the
+                        // next ctype(ns, type_str) is a HashMap lookup.  Key is
+                        // owned by the defs map; display_name aliases it when
+                        // the request is a simple identifier (or when no better
+                        // name was already set during initInner).
+                        const cache_key = self.gpa.dupe(u8, type_str) catch |err| report.fatal(err, "Occured when duping ctype cache key", .{ .type = type_str });
+                        if (ct.display_name == null or isSimpleTypeIdentifier(type_str)) {
+                            // Prefer the user-facing request string for simple ids.
+                            // Do not free a previous display_name here: initInner
+                            // only sets non-owned names (tag aliases).
+                            ct.display_name = cache_key;
+                            ct.display_name_owned = false;
                         }
+                        self.index.getPtr(ns).?.defs.put(cache_key, ct) catch |err| report.fatal(err, "Occured when caching ctype result in namespace defs", .{ .type = type_str });
                         ct.push(vm); // retains for Lua userdata
-                        ct.release(); // drop construction ownership; residual refs force-freed at Ffi.deinit (arena-backed)
+                        ct.release(); // drop construction ownership; residual refs force-freed at Ffi.deinit via defs
                         return 1;
                     }
                 },
@@ -3218,9 +3313,9 @@ const Ffi = struct {
         {
             const ns_ptr = self.index.getPtr(ns).?;
             const needle = extractTypeNeedle(type_str);
-            // Arena-backed: log.lua.err does not return (would leak GPA allocs).
-            const suggestions = suggestSimilarNames(self.arena, &ns_ptr.defs, needle, 5);
-            log.lua.err(vm, error.FfiCtypeTypeNotFound, "unknown type in namespace; did you mean one of the suggestions?", .{
+            // Arena-backed: report.lua.err does not return (would leak GPA allocs).
+            const suggestions = suggestSimilarNames(arena_allocator, &ns_ptr.defs, needle, 5);
+            report.lua.err(vm, error.FfiCtypeTypeNotFound, "unknown type in namespace; did you mean one of the suggestions?", .{
                 .namespace = ns,
                 .type = type_str,
                 .did_you_mean = suggestions,
@@ -3235,7 +3330,7 @@ const Ffi = struct {
 
         switch (cd.ctype.inner) {
             .int, .float, .bool, .@"enum", .pointer, .null => {
-                if (nargs > 1) log.lua.err(vm, error.FfiCdataExcessInitializers, "scalar cdata accepts at most one initializer", .{ .type = @tagName(cd.ctype.inner) });
+                if (nargs > 1) report.lua.err(vm, error.FfiCdataExcessInitializers, "scalar cdata accepts at most one initializer", .{ .type = @tagName(cd.ctype.inner) });
                 cd.set(vm, first_arg);
             },
             .array, .vector => {
@@ -3264,7 +3359,7 @@ const Ffi = struct {
                         else => false,
                     };
                     if (is_byte_elem) {
-                        const s = vm.toString(first_arg) catch |err| log.fatal(err, "Occured when reading string initializer for ffi.cdata", .{});
+                        const s = vm.toString(first_arg) catch |err| report.fatal(err, "Occured when reading string initializer for ffi.cdata", .{});
                         const base: [*]u8 = @ptrCast(@constCast(cd.value));
                         const capacity: usize = if (len == 0) s.len + 1 else @as(usize, @intCast(len));
                         const ncopy = @min(s.len, capacity);
@@ -3299,7 +3394,7 @@ const Ffi = struct {
                 }
 
                 // Flat list of initializers; excess is an error, remainder stays zero.
-                if (len != 0 and @as(u64, @intCast(nargs)) > len) log.lua.err(vm, error.FfiCdataExcessInitializers, "excess initializers for array cdata", .{ .len = len, .got = nargs });
+                if (len != 0 and @as(u64, @intCast(nargs)) > len) report.lua.err(vm, error.FfiCdataExcessInitializers, "excess initializers for array cdata", .{ .len = len, .got = nargs });
                 const nfill: i32 = if (len == 0) nargs else @intCast(@min(@as(u64, @intCast(nargs)), len));
                 var i: i32 = 0;
                 while (i < nfill) : (i += 1) self.initElement(vm, cd, i, first_arg + i);
@@ -3328,7 +3423,7 @@ const Ffi = struct {
                     self.initCDataFromArgs(vm, &child, first_arg + i, first_arg + i);
                 }
             },
-            else => log.lua.err(vm, error.FfiCdataInitUnsupportedType, "cannot initialize cdata of this type with initializer arguments", .{ .type = @tagName(cd.ctype.inner) }),
+            else => report.lua.err(vm, error.FfiCdataInitUnsupportedType, "cannot initialize cdata of this type with initializer arguments", .{ .type = @tagName(cd.ctype.inner) }),
         }
     }
 
@@ -3359,7 +3454,7 @@ const Ffi = struct {
                 _ = vm.getTable(-2);
                 const excess = vm.typeOf(-1) != .nil;
                 vm.pop(2); // value + table
-                if (excess) log.lua.err(vm, error.FfiCdataExcessInitializers, "excess initializers for array cdata", .{ .len = len });
+                if (excess) report.lua.err(vm, error.FfiCdataExcessInitializers, "excess initializers for array cdata", .{ .len = len });
                 return;
             }
             vm.pushInteger(ti);
@@ -3463,14 +3558,14 @@ const Ffi = struct {
         vm.pop(1); // table
     }
 
-    pub fn cdata(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn cdata(self: *@This(), vm: *zlua.Lua) i32 {
         const CTYPE = 1;
         const INIT = 2;
-        if (!CType.is(vm, CTYPE)) log.lua.err(vm, error.FfiCdataCtypeExpectedCType, "cdata first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
-        const item_ct = (vm.toUserdata(*CType, CTYPE) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.cdata", .{})).*;
+        if (!CType.is(vm, CTYPE)) report.lua.err(vm, error.FfiCdataCtypeExpectedCType, "cdata first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
+        const item_ct = (vm.toUserdata(*CType, CTYPE) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.cdata", .{})).*;
 
         const top = vm.getTop();
-        if (top > INIT) log.lua.err(vm, error.FfiCdataExcessInitializers, "cdata accepts at most one initializer (use a table for aggregates)", .{});
+        if (top > INIT) report.lua.err(vm, error.FfiCdataExcessInitializers, "cdata accepts at most one initializer (use a table for aggregates)", .{});
         const has_init = top >= INIT;
 
         // Incomplete array (T[]): second argument is the element count (nelem).
@@ -3478,27 +3573,28 @@ const Ffi = struct {
         const is_vla = item_ct.inner == .array and item_ct.inner.array.len == 0;
         // VLS: struct with trailing flexible array; nelem sizes the tail.
         const is_vls = CData.ctypeIsVls(item_ct);
+        const arena_allocator = self.arena.allocator();
         if (is_vla or is_vls) {
             if (!has_init) {
                 if (is_vla)
-                    log.lua.err(vm, error.FfiCdataVlaNeedsLen, "incomplete array type (T[]) requires an element count: ffi.cdata(ctype, nelem)", .{})
+                    report.lua.err(vm, error.FfiCdataVlaNeedsLen, "incomplete array type (T[]) requires an element count: ffi.cdata(ctype, nelem)", .{})
                 else
-                    log.lua.err(vm, error.FfiCdataVlaNeedsLen, "variable-length struct (flexible array) requires an element count: ffi.cdata(ctype, nelem)", .{});
+                    report.lua.err(vm, error.FfiCdataVlaNeedsLen, "variable-length struct (flexible array) requires an element count: ffi.cdata(ctype, nelem)", .{});
             }
-            if (vm.typeOf(INIT) != .number) log.lua.err(vm, error.FfiCdataVlaLenExpectedNumber, "VLA/VLS element count must be a non-negative integer", .{ .lua_type = vm.typeOf(INIT) });
-            const nelem_i = vm.toInteger(INIT) catch |err| log.fatal(err, "Occured when reading VLA/VLS element count for ffi.cdata", .{});
-            if (nelem_i < 0) log.lua.err(vm, error.FfiCdataVlaNegativeLen, "VLA/VLS element count must be non-negative", .{ .len = nelem_i });
+            if (vm.typeOf(INIT) != .number) report.lua.err(vm, error.FfiCdataVlaLenExpectedNumber, "VLA/VLS element count must be a non-negative integer", .{ .lua_type = vm.typeOf(INIT) });
+            const nelem_i = vm.toInteger(INIT) catch |err| report.fatal(err, "Occured when reading VLA/VLS element count for ffi.cdata", .{});
+            if (nelem_i < 0) report.lua.err(vm, error.FfiCdataVlaNegativeLen, "VLA/VLS element count must be non-negative", .{ .len = nelem_i });
             const nelem: u64 = @intCast(nelem_i);
 
             const total: usize = if (is_vla) blk: {
                 const elem_ct = item_ct.inner.array.item;
                 const elem_sz = elem_ct.sizeOf();
-                if (elem_sz == 0) log.lua.err(vm, error.FfiCdataVlaIncompleteElement, "cannot allocate incomplete array of incomplete element type", .{});
+                if (elem_sz == 0) report.lua.err(vm, error.FfiCdataVlaIncompleteElement, "cannot allocate incomplete array of incomplete element type", .{});
                 break :blk elem_sz *% @as(usize, @intCast(nelem));
             } else blk: {
-                const flex = CData.flexibleField(item_ct) orelse log.lua.err(vm, error.FfiCdataVlsNoFlexibleField, "VLS type has no trailing flexible array field", .{});
+                const flex = CData.flexibleField(item_ct) orelse report.lua.err(vm, error.FfiCdataVlsNoFlexibleField, "VLS type has no trailing flexible array field", .{});
                 const elem_sz = flex.type.inner.array.item.sizeOf();
-                if (elem_sz == 0) log.lua.err(vm, error.FfiCdataVlaIncompleteElement, "cannot allocate VLS with incomplete flexible element type", .{});
+                if (elem_sz == 0) report.lua.err(vm, error.FfiCdataVlaIncompleteElement, "cannot allocate VLS with incomplete flexible element type", .{});
                 // Prefix is the incomplete struct size (offset of flexible array,
                 // already aligned per C layout). Tail is nelem elements.
                 break :blk flex.offset +% (elem_sz *% @as(usize, @intCast(nelem)));
@@ -3507,7 +3603,7 @@ const Ffi = struct {
             // Allocate at least 1 byte so zero-length VLA/VLS still get a stable pointer.
             const alloc_size: usize = if (total == 0) 1 else total;
             const alignment = item_ct.alignOf();
-            const mem = allocAligned(self.arena, alignment, alloc_size) catch |err| log.fatal(err, "Occured when allocating memory for VLA/VLS ffi.cdata", .{});
+            const mem = allocAligned(arena_allocator, alignment, alloc_size) catch |err| report.fatal(err, "Occured when allocating memory for VLA/VLS ffi.cdata", .{});
             @memset(mem, 0);
 
             var cd: CData = undefined;
@@ -3519,13 +3615,13 @@ const Ffi = struct {
 
         // Pure allocation only. Initialisation from a Lua value/table is done
         // via the dedicated helpers (struct_from_table, arr_from_table, ...).
-        if (has_init) log.lua.err(vm, error.FfiCdataExcessInitializers, "ffi.cdata allocates only; use struct_from_table/union_from_table/arr_from_table/vec_from_table (or a VLA/VLS length) to initialise", .{});
+        if (has_init) report.lua.err(vm, error.FfiCdataExcessInitializers, "ffi.cdata allocates only; use struct_from_table/union_from_table/arr_from_table/vec_from_table (or a VLA/VLS length) to initialise", .{});
 
         const alignment = item_ct.alignOf();
         const item_size = item_ct.sizeOf();
         const total: usize = if (item_size == 0) 1 else item_size;
 
-        const mem = allocAligned(self.arena, alignment, total) catch |err| log.fatal(err, "Occured when allocating memory for ffi.cdata", .{});
+        const mem = allocAligned(arena_allocator, alignment, total) catch |err| report.fatal(err, "Occured when allocating memory for ffi.cdata", .{});
         @memset(mem, 0);
 
         var cd: CData = undefined;
@@ -3538,17 +3634,17 @@ const Ffi = struct {
     // Read a Lua string from a char / unsigned char / signed char array CData.
     // Optional second argument is an explicit byte length (otherwise NUL-terminated
     // or the full array length when fixed/VLA length is known).
-    pub fn string_from_arr(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn stringFromArr(self: @This(), vm: *zlua.Lua) i32 {
         _ = self;
         const ARR = 1;
         const LEN = 2;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiStringFromArrMissingArg, "string_from_arr expects a char/u8 array CData argument", .{});
-        if (!CData.is(vm, ARR)) log.lua.err(vm, error.FfiStringFromArrExpectedCData, "string_from_arr expects a CData userdata", .{ .lua_type = vm.typeOf(ARR) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiStringFromArrMissingArg, "string_from_arr expects a char/u8 array CData argument", .{});
+        if (!CData.is(vm, ARR)) report.lua.err(vm, error.FfiStringFromArrExpectedCData, "string_from_arr expects a CData userdata", .{ .lua_type = vm.typeOf(ARR) });
 
-        const cd = vm.toUserdata(CData, ARR) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.string_from_arr", .{});
+        const cd = vm.toUserdata(CData, ARR) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.string_from_arr", .{});
         const arr = switch (cd.ctype.inner) {
             .array => |a| a,
-            else => log.lua.err(vm, error.FfiStringFromArrNotArray, "string_from_arr expects an array CData", .{ .type = @tagName(cd.ctype.inner) }),
+            else => report.lua.err(vm, error.FfiStringFromArrNotArray, "string_from_arr expects an array CData", .{ .type = @tagName(cd.ctype.inner) }),
         };
         // Element must be a 1-byte integer (char family).
         const elem_ok = switch (arr.item.inner) {
@@ -3558,14 +3654,14 @@ const Ffi = struct {
             },
             else => false,
         };
-        if (!elem_ok) log.lua.err(vm, error.FfiStringFromArrBadElement, "string_from_arr expects a char / signed char / unsigned char array", .{ .type = @tagName(arr.item.inner) });
+        if (!elem_ok) report.lua.err(vm, error.FfiStringFromArrBadElement, "string_from_arr expects a char / signed char / unsigned char array", .{ .type = @tagName(arr.item.inner) });
 
         const has_len = vm.getTop() >= LEN and vm.typeOf(LEN) != .nil;
         var explicit_len: ?usize = null;
         if (has_len) {
-            if (vm.typeOf(LEN) != .number) log.lua.err(vm, error.FfiStringFromArrLenExpectedNumber, "string_from_arr length argument should be a number", .{ .lua_type = vm.typeOf(LEN) });
-            const n = vm.toInteger(LEN) catch |err| log.fatal(err, "Occured when reading length for ffi.string_from_arr", .{});
-            if (n < 0) log.lua.err(vm, error.FfiStringFromArrNegativeLen, "string_from_arr length must be non-negative", .{ .len = n });
+            if (vm.typeOf(LEN) != .number) report.lua.err(vm, error.FfiStringFromArrLenExpectedNumber, "string_from_arr length argument should be a number", .{ .lua_type = vm.typeOf(LEN) });
+            const n = vm.toInteger(LEN) catch |err| report.fatal(err, "Occured when reading length for ffi.string_from_arr", .{});
+            if (n < 0) report.lua.err(vm, error.FfiStringFromArrNegativeLen, "string_from_arr length must be non-negative", .{ .len = n });
             explicit_len = @intCast(n);
         }
 
@@ -3589,25 +3685,25 @@ const Ffi = struct {
     }
 
     // Read a Lua string from a pointer CData (or ffi.NULL). Optional length.
-    pub fn string_from_ptr(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn stringFromPtr(self: @This(), vm: *zlua.Lua) i32 {
         _ = self;
         const PTR = 1;
         const LEN = 2;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiStringFromPtrMissingArg, "string_from_ptr expects a pointer CData or NULL argument", .{});
-        if (!CData.is(vm, PTR)) log.lua.err(vm, error.FfiStringFromPtrExpectedCData, "string_from_ptr expects a CData userdata", .{ .lua_type = vm.typeOf(PTR) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiStringFromPtrMissingArg, "string_from_ptr expects a pointer CData or NULL argument", .{});
+        if (!CData.is(vm, PTR)) report.lua.err(vm, error.FfiStringFromPtrExpectedCData, "string_from_ptr expects a CData userdata", .{ .lua_type = vm.typeOf(PTR) });
 
-        const cd = vm.toUserdata(CData, PTR) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.string_from_ptr", .{});
+        const cd = vm.toUserdata(CData, PTR) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.string_from_ptr", .{});
         const raw_ptr: ?*const anyopaque = switch (cd.ctype.inner) {
             .pointer, .null => @as(*align(1) const ?*anyopaque, @ptrCast(cd.value)).*,
-            else => log.lua.err(vm, error.FfiStringFromPtrNotPointer, "string_from_ptr expects a pointer or null CData", .{ .type = @tagName(cd.ctype.inner) }),
+            else => report.lua.err(vm, error.FfiStringFromPtrNotPointer, "string_from_ptr expects a pointer or null CData", .{ .type = @tagName(cd.ctype.inner) }),
         };
 
         const has_len = vm.getTop() >= LEN and vm.typeOf(LEN) != .nil;
         var explicit_len: ?usize = null;
         if (has_len) {
-            if (vm.typeOf(LEN) != .number) log.lua.err(vm, error.FfiStringFromPtrLenExpectedNumber, "string_from_ptr length argument should be a number", .{ .lua_type = vm.typeOf(LEN) });
-            const n = vm.toInteger(LEN) catch |err| log.fatal(err, "Occured when reading length for ffi.string_from_ptr", .{});
-            if (n < 0) log.lua.err(vm, error.FfiStringFromPtrNegativeLen, "string_from_ptr length must be non-negative", .{ .len = n });
+            if (vm.typeOf(LEN) != .number) report.lua.err(vm, error.FfiStringFromPtrLenExpectedNumber, "string_from_ptr length argument should be a number", .{ .lua_type = vm.typeOf(LEN) });
+            const n = vm.toInteger(LEN) catch |err| report.fatal(err, "Occured when reading length for ffi.string_from_ptr", .{});
+            if (n < 0) report.lua.err(vm, error.FfiStringFromPtrNegativeLen, "string_from_ptr length must be non-negative", .{ .len = n });
             explicit_len = @intCast(n);
         }
 
@@ -3626,12 +3722,12 @@ const Ffi = struct {
     pub fn cdef(self: *@This(), vm: *zlua.Lua) i32 {
         const NAMESPACE = 1;
         const SOURCE = 2;
-        if (vm.typeOf(NAMESPACE) != .string) log.lua.err(vm, error.FfiCdefNamespaceExpectedString, "Namespace argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(NAMESPACE) });
-        if (vm.typeOf(SOURCE) != .string) log.lua.err(vm, error.FfiCdefSourceExpectedString, "Source argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(SOURCE) });
-        const ns = vm.toString(NAMESPACE) catch |err| log.fatal(err, "Occured when reading namespace argument from main Lua VM stack", .{});
-        const source = vm.toString(SOURCE) catch |err| log.fatal(err, "Occured when reading source argument from main Lua VM stack", .{});
+        if (vm.typeOf(NAMESPACE) != .string) report.lua.err(vm, error.FfiCdefNamespaceExpectedString, "Namespace argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(NAMESPACE) });
+        if (vm.typeOf(SOURCE) != .string) report.lua.err(vm, error.FfiCdefSourceExpectedString, "Source argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(SOURCE) });
+        const ns = vm.toString(NAMESPACE) catch |err| report.fatal(err, "Occured when reading namespace argument from main Lua VM stack", .{});
+        const source = vm.toString(SOURCE) catch |err| report.fatal(err, "Occured when reading source argument from main Lua VM stack", .{});
 
-        if (!self.index.contains(ns)) log.lua.err(vm, error.FfiCdefUnknownNamespace, "This namespace does not exist", .{ .key = ns });
+        if (!self.index.contains(ns)) report.lua.err(vm, error.FfiCdefUnknownNamespace, "This namespace does not exist", .{ .key = ns });
 
         // Prepend va_list scaffolding so the C frontend accepts va_list /
         // __builtin_va_list / __va_list_tag in user declarations.  Only the
@@ -3639,51 +3735,52 @@ const Ffi = struct {
         // only and is re-injected on every compile (including ctype).
         //
         // Single allocation transferred to the compilation unit - avoid an
-        // intermediate buffer that would leak when log.lua.err longjmps past
+        // intermediate buffer that would leak when report.lua.err longjmps past
         // Zig `defer` on diagnostic / redefinition error paths.
         const owned = blk: {
             const total = va_list_c_preamble.len + source.len;
-            const buf = self.gpa.allocSentinel(u8, total, 0) catch |err| log.fatal(err, "Occured when allocating cdef source with va_list preamble", .{});
+            const buf = self.gpa.allocSentinel(u8, total, 0) catch |err| report.fatal(err, "Occured when allocating cdef source with va_list preamble", .{});
             @memcpy(buf[0..va_list_c_preamble.len], va_list_c_preamble);
             @memcpy(buf[va_list_c_preamble.len..][0..source.len], source);
             break :blk buf;
         };
+        const arena_allocator = self.arena.allocator();
         var diag: aro.Diagnostics = .{
             .output = .{
                 .to_list = .{
                     .messages = .empty,
-                    .arena = self.arena_instance.*,
+                    .arena = self.arena,
                 },
             },
         };
 
-        var environ_map = self.environ.createMap(self.gpa) catch |err| log.fatal(err, "Occured when creating Environ Map", .{});
+        var environ_map = self.environ.createMap(self.gpa) catch |err| report.fatal(err, "Occured when creating Environ Map", .{});
         defer environ_map.deinit();
 
         var comp = aro.Compilation.init(.{
             .gpa = self.gpa,
-            .arena = self.arena,
+            .arena = arena_allocator,
             .io = self.io,
             .diagnostics = &diag,
             .environ_map = &environ_map,
-        }) catch |err| log.fatal(err, "Occured when initializing a compilation unit", .{});
+        }) catch |err| report.fatal(err, "Occured when initializing a compilation unit", .{});
         defer comp.deinit();
         configureAroCompilation(&comp);
-        comp.type_store.initNamedTypes(&comp) catch |err| log.fatal(err, "Occured when initializing aro named types", .{});
+        comp.type_store.initNamedTypes(&comp) catch |err| report.fatal(err, "Occured when initializing aro named types", .{});
 
-        const src = comp.addSourceFromOwnedBuffer("<ffi.cdef>", owned, .user) catch |err| log.fatal(err, "Occured when adding C source", .{});
+        const src = comp.addSourceFromOwnedBuffer("<ffi.cdef>", owned, .user) catch |err| report.fatal(err, "Occured when adding C source", .{});
 
-        var pp = aro.Preprocessor.init(&comp, .{ .base_file = src.id }) catch |err| log.fatal(err, "Occured when initializing preprocessor", .{});
+        var pp = aro.Preprocessor.init(&comp, .{ .base_file = src.id }) catch |err| report.fatal(err, "Occured when initializing preprocessor", .{});
         defer pp.deinit();
 
-        const eof = pp.preprocess(src) catch |err| log.fatal(err, "Occured when preprocessing C source", .{});
-        pp.addToken(eof) catch |err| log.fatal(err, "Occured when adding EOF token", .{});
+        const eof = pp.preprocess(src) catch |err| report.fatal(err, "Occured when preprocessing C source", .{});
+        pp.addToken(eof) catch |err| report.fatal(err, "Occured when adding EOF token", .{});
 
         var c_tree = pp.parse() catch |err| {
             pp.deinit();
             comp.deinit();
             environ_map.deinit();
-            log.lua.err(vm, err, "Occured when parsing C into an AST", .{});
+            report.lua.err(vm, err, "Occured when parsing C into an AST", .{});
         };
         defer c_tree.deinit();
 
@@ -3691,8 +3788,8 @@ const Ffi = struct {
             const messages = comp.diagnostics.output.to_list.messages.items;
             for (messages) |*msg| {
                 if (msg.location) |*loc| {
-                    loc.path = self.arena.dupe(u8, loc.path) catch |err| log.fatal(err, "Occured when duplicating diagnostic path", .{});
-                    loc.line = self.arena.dupe(u8, loc.line) catch |err| log.fatal(err, "Occured when duplicating diagnostic line", .{});
+                    loc.path = arena_allocator.dupe(u8, loc.path) catch |err| report.fatal(err, "Occured when duplicating diagnostic path", .{});
+                    loc.line = arena_allocator.dupe(u8, loc.line) catch |err| report.fatal(err, "Occured when duplicating diagnostic line", .{});
                 }
             }
             c_tree.deinit();
@@ -3700,7 +3797,7 @@ const Ffi = struct {
             comp.deinit();
             environ_map.deinit();
             // Actionable summary first; full aro diagnostics as secondary detail.
-            log.lua.err(vm, error.CdefCompilationFailed, "cdef failed to parse C declarations in namespace; see aro_diagnostics for details", .{
+            report.lua.err(vm, error.CdefCompilationFailed, "cdef failed to parse C declarations in namespace; see aro_diagnostics for details", .{
                 .namespace = ns,
                 .aro_diagnostics = messages,
             });
@@ -3744,12 +3841,12 @@ const Ffi = struct {
                 pp.deinit();
                 comp.deinit();
                 environ_map.deinit();
-                log.lua.err(vm, error.FfiCdefDefinitionsAlreadyExists, "You can't redefined a definition", .{ .namespace = ns, .key = name_slice });
+                report.lua.err(vm, error.FfiCdefDefinitionsAlreadyExists, "You can't redefined a definition", .{ .namespace = ns, .key = name_slice });
             }
 
-            ct = self.gpa.create(CType) catch |err| log.fatal(err, "Occured when creating pointer CType for cdef", .{});
-            ct.init(self.gpa, qt, &comp, &c_tree) catch |err| log.fatal(err, "Occured when translating qualtype", .{ .name = name_slice });
-            name = self.gpa.dupe(u8, name_slice) catch |err| log.fatal(err, "Occured when allocating CType name", .{});
+            ct = self.gpa.create(CType) catch |err| report.fatal(err, "Occured when creating pointer CType for cdef", .{});
+            ct.init(self.gpa, qt, &comp, &c_tree) catch |err| report.fatal(err, "Occured when translating qualtype", .{ .name = name_slice });
+            name = self.gpa.dupe(u8, name_slice) catch |err| report.fatal(err, "Occured when allocating CType name", .{});
             // Prefer a tag name already captured during initInner (struct Foo /
             // union Bar / enum E).  Only fall back to the declaration name
             // (typedef alias, etc.) when no tag was available.
@@ -3758,11 +3855,11 @@ const Ffi = struct {
                 ct.display_name_owned = false;
             }
 
-            self.index.getPtr(ns).?.defs.put(name, ct) catch |err| log.fatal(err, "Occured when adding CType definition", .{ .namespace = ns, .key = name });
+            self.index.getPtr(ns).?.defs.put(name, ct) catch |err| report.fatal(err, "Occured when adding CType definition", .{ .namespace = ns, .key = name });
         }
         // Record only the user source (not the va_list preamble) so subsequent
         // ctype recompiles prepend the preamble once rather than stacking copies.
-        self.index.getPtr(ns).?.cdef_sources.appendSlice(self.gpa, source) catch |err| log.fatal(err, "Occured when concatenating definitions", .{ .namespace = ns, .key = name });
+        self.index.getPtr(ns).?.cdef_sources.appendSlice(self.gpa, source) catch |err| report.fatal(err, "Occured when concatenating definitions", .{ .namespace = ns, .key = name });
 
         return 0;
     }
@@ -3772,19 +3869,19 @@ const Ffi = struct {
     pub fn load(self: *@This(), vm: *zlua.Lua) i32 {
         const NAMESPACE = 1;
         const PATH = 2;
-        if (vm.typeOf(NAMESPACE) != .string) log.lua.err(vm, error.FfiLoadNamespaceExpectedString, "Namespace argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(NAMESPACE) });
-        if (vm.getTop() < PATH) log.lua.err(vm, error.FfiLoadMissingPath, "load expects a non-empty path string (use ffi.bind for default search)", .{});
-        if (vm.typeOf(PATH) != .string) log.lua.err(vm, error.FfiLoadPathExpectedString, "Path argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(PATH) });
-        const ns = vm.toString(NAMESPACE) catch |err| log.fatal(err, "Occured when reading namespace argument from main Lua VM stack", .{});
-        const path = vm.toString(PATH) catch |err| log.fatal(err, "Occured when reading path argument from main Lua VM stack", .{});
-        if (path.len == 0) log.lua.err(vm, error.FfiLoadEmptyPath, "load path must be non-empty (use ffi.bind for default search)", .{});
+        if (vm.typeOf(NAMESPACE) != .string) report.lua.err(vm, error.FfiLoadNamespaceExpectedString, "Namespace argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(NAMESPACE) });
+        if (vm.getTop() < PATH) report.lua.err(vm, error.FfiLoadMissingPath, "load expects a non-empty path string (use ffi.bind for default search)", .{});
+        if (vm.typeOf(PATH) != .string) report.lua.err(vm, error.FfiLoadPathExpectedString, "Path argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(PATH) });
+        const ns = vm.toString(NAMESPACE) catch |err| report.fatal(err, "Occured when reading namespace argument from main Lua VM stack", .{});
+        const path = vm.toString(PATH) catch |err| report.fatal(err, "Occured when reading path argument from main Lua VM stack", .{});
+        if (path.len == 0) report.lua.err(vm, error.FfiLoadEmptyPath, "load path must be non-empty (use ffi.bind for default search)", .{});
 
-        if (!self.index.contains(ns)) log.lua.err(vm, error.FfiLoadUnknownNamespace, "This namespace does not exist", .{ .key = ns });
+        if (!self.index.contains(ns)) report.lua.err(vm, error.FfiLoadUnknownNamespace, "This namespace does not exist", .{ .key = ns });
 
         self.index.getPtr(ns).?.dynlib = .{
             .named = std.DynLib.open(path) catch |err| switch (err) {
-                error.FileNotFound, error.AccessDenied, error.NotElfFile, error.NotDynamicLibrary => log.lua.err(vm, error.FfiLoadDynLibOpenFailed, "Failed to open dynamic library", .{ .path = path }),
-                else => log.fatal(err, "Occured when opening dynamic library", .{ .path = path }),
+                error.FileNotFound, error.AccessDenied, error.NotElfFile, error.NotDynamicLibrary => report.lua.err(vm, error.FfiLoadDynLibOpenFailed, "Failed to open dynamic library", .{ .path = path }),
+                else => report.fatal(err, "Occured when opening dynamic library", .{ .path = path }),
             },
         };
 
@@ -3794,13 +3891,13 @@ const Ffi = struct {
     // Bind a namespace to the process default symbol search (dlopen(null)).
     pub fn bind(self: *@This(), vm: *zlua.Lua) i32 {
         const NAMESPACE = 1;
-        if (vm.typeOf(NAMESPACE) != .string) log.lua.err(vm, error.FfiBindNamespaceExpectedString, "Namespace argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(NAMESPACE) });
-        const ns = vm.toString(NAMESPACE) catch |err| log.fatal(err, "Occured when reading namespace argument from main Lua VM stack", .{});
+        if (vm.typeOf(NAMESPACE) != .string) report.lua.err(vm, error.FfiBindNamespaceExpectedString, "Namespace argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(NAMESPACE) });
+        const ns = vm.toString(NAMESPACE) catch |err| report.fatal(err, "Occured when reading namespace argument from main Lua VM stack", .{});
 
-        if (!self.index.contains(ns)) log.lua.err(vm, error.FfiBindUnknownNamespace, "This namespace does not exist", .{ .key = ns });
+        if (!self.index.contains(ns)) report.lua.err(vm, error.FfiBindUnknownNamespace, "This namespace does not exist", .{ .key = ns });
 
         self.index.getPtr(ns).?.dynlib = .{
-            .default = std.c.dlopen(null, .{ .LAZY = true }) orelse log.fatal(error.FfiBindDlOpenNullFailed, "dlopen(null) failed", .{}),
+            .default = std.c.dlopen(null, .{ .LAZY = true }) orelse report.fatal(error.FfiBindDlOpenNullFailed, "dlopen(null) failed", .{}),
         };
 
         return 0;
@@ -3808,39 +3905,40 @@ const Ffi = struct {
 
     pub fn namespace(self: *@This(), vm: *zlua.Lua) i32 {
         const NAMESPACE = 1;
-        if (vm.typeOf(NAMESPACE) != .string) log.lua.err(vm, error.FfiNamespaceNamespaceExpectedString, "Namespace argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(NAMESPACE) });
-        const ns = vm.toString(NAMESPACE) catch |err| log.fatal(err, "Occured when reading namespace argument from main Lua VM stack", .{});
+        if (vm.typeOf(NAMESPACE) != .string) report.lua.err(vm, error.FfiNamespaceNamespaceExpectedString, "Namespace argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(NAMESPACE) });
+        const ns = vm.toString(NAMESPACE) catch |err| report.fatal(err, "Occured when reading namespace argument from main Lua VM stack", .{});
 
-        if (self.index.contains(ns)) log.lua.err(vm, error.FfiNamespaceNamespaceAlreadyExist, "This namespace is already used", .{ .key = ns });
+        if (self.index.contains(ns)) report.lua.err(vm, error.FfiNamespaceNamespaceAlreadyExist, "This namespace is already used", .{ .key = ns });
 
-        const duped = self.gpa.dupe(u8, ns) catch |err| log.fatal(err, "Occured when duping namespace key", .{});
+        const duped = self.gpa.dupe(u8, ns) catch |err| report.fatal(err, "Occured when duping namespace key", .{});
 
-        self.index.put(duped, undefined) catch |err| log.fatal(err, "Occured when adding namespace", .{});
+        self.index.put(duped, undefined) catch |err| report.fatal(err, "Occured when adding namespace", .{});
         self.index.getPtr(ns).?.init(self.gpa);
 
         return 0;
     }
 
-    pub fn cnamespaceIndex(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn cnamespaceIndex(self: *@This(), vm: *zlua.Lua) i32 {
         const NAMESPACE_TABLE = 1;
         const NAME = 2;
-        if (vm.typeOf(NAMESPACE_TABLE) != .table) log.lua.err(vm, error.FfiCNamespaceIndexNamespaceTableExpectedTable, "Namespace table argument should be a table from main Lua VM stack", .{ .lua_type = vm.typeOf(NAMESPACE_TABLE) });
-        if (vm.typeOf(NAME) != .string) log.lua.err(vm, error.FfiCNamespaceIndexNameExpectedString, "Name argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(NAME) });
-        const name = vm.toString(NAME) catch |err| log.fatal(err, "Occured when reading name argument from main Lua VM stack", .{});
+        if (vm.typeOf(NAMESPACE_TABLE) != .table) report.lua.err(vm, error.FfiCNamespaceIndexNamespaceTableExpectedTable, "Namespace table argument should be a table from main Lua VM stack", .{ .lua_type = vm.typeOf(NAMESPACE_TABLE) });
+        if (vm.typeOf(NAME) != .string) report.lua.err(vm, error.FfiCNamespaceIndexNameExpectedString, "Name argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(NAME) });
+        const name = vm.toString(NAME) catch |err| report.fatal(err, "Occured when reading name argument from main Lua VM stack", .{});
 
         const TOP_OF_STACK = -1;
         _ = vm.getField(NAMESPACE_TABLE, "__name");
-        if (vm.typeOf(TOP_OF_STACK) != .string) log.lua.err(vm, error.FfiCNamespaceIndexMissingName, "cnamespace table is missing its __name field", .{});
-        const ns = vm.toString(TOP_OF_STACK) catch |err| log.fatal(err, "Occured when reading __name from cnamespace table", .{});
+        if (vm.typeOf(TOP_OF_STACK) != .string) report.lua.err(vm, error.FfiCNamespaceIndexMissingName, "cnamespace table is missing its __name field", .{});
+        const ns = vm.toString(TOP_OF_STACK) catch |err| report.fatal(err, "Occured when reading __name from cnamespace table", .{});
         vm.pop(1);
 
-        if (!self.index.contains(ns)) log.lua.err(vm, error.FfiCnamespaceIndexUnknownNamespace, "This namespace does not exist", .{ .key = ns });
+        if (!self.index.contains(ns)) report.lua.err(vm, error.FfiCnamespaceIndexUnknownNamespace, "This namespace does not exist", .{ .key = ns });
 
         const ns_ptr = self.index.getPtr(ns).?;
+        const arena_allocator = self.arena.allocator();
         const ct = ns_ptr.defs.get(name) orelse {
-            // Arena-backed: log.lua.err does not return (would leak GPA allocs).
-            const suggestions = suggestSimilarNames(self.arena, &ns_ptr.defs, name, 5);
-            log.lua.err(vm, error.FfiCNamespaceIndexMissingDefinition, "unknown type or symbol in namespace; did you mean one of the suggestions?", .{
+            // Arena-backed: report.lua.err does not return (would leak GPA allocs).
+            const suggestions = suggestSimilarNames(arena_allocator, &ns_ptr.defs, name, 5);
+            report.lua.err(vm, error.FfiCNamespaceIndexMissingDefinition, "unknown type or symbol in namespace; did you mean one of the suggestions?", .{
                 .namespace = ns,
                 .symbol = name,
                 .did_you_mean = suggestions,
@@ -3852,19 +3950,19 @@ const Ffi = struct {
             return 1;
         }
 
-        if (ns_ptr.dynlib == null) log.lua.err(vm, error.FfiCnamespaceIndexUnloadedLibrary, "You must load a dynamic library before using it", .{ .key = ns });
+        if (ns_ptr.dynlib == null) report.lua.err(vm, error.FfiCnamespaceIndexUnloadedLibrary, "You must load a dynamic library before using it", .{ .key = ns });
 
         // dlsym requires a NUL-terminated C string.  Lua/zlua toString
         // yields a length-bounded slice; the byte after the slice is not
         // guaranteed to be 0.  Always pass a temporary NUL-terminated copy.
-        const name_z = self.arena.dupeSentinel(u8, name, 0) catch |err| log.fatal(err, "Occured when NUL-terminating symbol name for dlsym", .{ .symbol = name });
+        const name_z = arena_allocator.dupeSentinel(u8, name, 0) catch |err| report.fatal(err, "Occured when NUL-terminating symbol name for dlsym", .{ .symbol = name });
         const ptr = switch (ns_ptr.dynlib.?) {
             .named => |*n| n.lookup(*const anyopaque, name_z),
             .default => |d| std.c.dlsym(d, name_z.ptr),
         };
 
         var cd: CData = undefined;
-        cd.init(ct, ptr orelse log.lua.err(vm, error.FfiCNamespaceIndexSymbolNotFound, "symbol not found in loaded library (definition exists but dlsym failed)", .{
+        cd.init(ct, ptr orelse report.lua.err(vm, error.FfiCNamespaceIndexSymbolNotFound, "symbol not found in loaded library (definition exists but dlsym failed)", .{
             .namespace = ns,
             .symbol = name,
         }));
@@ -3876,12 +3974,12 @@ const Ffi = struct {
     pub fn indexIndex(self: @This(), vm: *zlua.Lua) i32 {
         const INDEX = 1;
         const NAME = 2;
-        if (vm.typeOf(INDEX) != .table) log.lua.err(vm, error.FfiIndexIndexIndexExpectedTable, "Index argument should be a table from main Lua VM stack", .{ .lua_type = vm.typeOf(INDEX) });
-        if (!userdataMetatableIs(vm, INDEX, "Index")) log.lua.err(vm, error.FfiIndexIndexIndexExpectedIndexMetatable, "Index argument should be a table with the ffi.Index metatable", .{ .src = .{} });
-        if (vm.typeOf(NAME) != .string) log.lua.err(vm, error.FfiIndexIndexNameExpectedString, "Name argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(NAME) });
-        const name = vm.toString(NAME) catch |err| log.fatal(err, "Occured when reading name argument from main Lua VM stack", .{});
+        if (vm.typeOf(INDEX) != .table) report.lua.err(vm, error.FfiIndexIndexIndexExpectedTable, "Index argument should be a table from main Lua VM stack", .{ .lua_type = vm.typeOf(INDEX) });
+        if (!userdataMetatableIs(vm, INDEX, "Index")) report.lua.err(vm, error.FfiIndexIndexIndexExpectedIndexMetatable, "Index argument should be a table with the ffi.Index metatable", .{ .src = .{} });
+        if (vm.typeOf(NAME) != .string) report.lua.err(vm, error.FfiIndexIndexNameExpectedString, "Name argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(NAME) });
+        const name = vm.toString(NAME) catch |err| report.fatal(err, "Occured when reading name argument from main Lua VM stack", .{});
 
-        if (!self.index.contains(name)) log.lua.err(vm, error.FfiIndexIndexUnknownNamespace, "This namespace does not exist", .{ .key = name });
+        if (!self.index.contains(name)) report.lua.err(vm, error.FfiIndexIndexUnknownNamespace, "This namespace does not exist", .{ .key = name });
 
         const TOP_OF_STACK = -1;
         const FFI_CNAMESPACETABLE_INSTANCE_NPOS = -2;
@@ -3890,11 +3988,46 @@ const Ffi = struct {
         _ = vm.pushString(name);
         vm.setField(FFI_CNAMESPACETABLE_INSTANCE_NPOS, "__name");
 
-        _ = vm.getGlobal("ffi");
+        pushFfiTable(vm);
         _ = vm.getField(TOP_OF_STACK, "CNamespace");
         vm.remove(FFITABLE_NPOS);
         vm.setMetatable(FFI_CNAMESPACETABLE_INSTANCE_NPOS);
 
+        return 1;
+    }
+
+    // LuaJIT-style errno accessor.
+    //
+    //   mana.ffi.errno()      -> last snapshot (also refreshes from libc so a
+    //                           direct write via __errno_location is visible)
+    //   mana.ffi.errno(n)     -> sets snapshot + libc, returns previous value
+    //
+    // The snapshot is updated after every managed foreign call; host ops
+    // re-publish it so observers of *__errno_location() agree.
+    pub fn errno(self: *@This(), vm: *zlua.Lua) i32 {
+        _ = self;
+        const p = errnoPtr();
+        // Get: refresh the snapshot from libc so an explicit store through
+        // __errno_location() (or a restore that only wrote the libc cell) is
+        // observed without requiring a foreign call that sets errno.
+        if (vm.getTop() < 1 or vm.typeOf(1) == .nil) {
+            last_errno = p.*;
+            vm.pushInteger(last_errno);
+            return 1;
+        }
+        if (vm.typeOf(1) != .number) report.lua.err(vm, error.FfiErrnoExpectedNumber, "ffi.errno setter expects an integer", .{ .lua_type = vm.typeOf(1) });
+        // Set: previous value comes from *live* libc, not last_errno.  A
+        // managed call to __errno_location() (e.g. test helpers that save /
+        // restore errno around stderr writes) snapshots whatever libc held at
+        // call time - including a transient 0 left by write(2) - and can leave
+        // last_errno stale while a later restore has already put the real
+        // value back into the libc cell.  Returning p.* matches LuaJIT and
+        // stays correct across that pattern.
+        const prev: c_int = p.*;
+        const new_val: c_int = @intCast(vm.toInteger(1) catch |err| report.fatal(err, "Occured when reading ffi.errno value", .{}));
+        last_errno = new_val;
+        p.* = new_val;
+        vm.pushInteger(prev);
         return 1;
     }
 
@@ -3908,30 +4041,30 @@ const Ffi = struct {
     pub fn call(self: *@This(), vm: *zlua.Lua) i32 {
         const CDATA = 1;
 
-        if (!CData.is(vm, CDATA)) log.fatal(error.FfiCallCdataExpectedCData, "ffi.call expected a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
+        if (!CData.is(vm, CDATA)) report.fatal(error.FfiCallCdataExpectedCData, "ffi.call expected a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
 
-        const cd = vm.toUserdata(CData, CDATA) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.call", .{});
+        const cd = vm.toUserdata(CData, CDATA) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.call", .{});
         // Cast/callback cdata may lack a symbol name; never force-unwrap.
         const fn_name: []const u8 = cd.name orelse "<anonymous>";
 
         const func: CType.Func, const fn_ptr: *const fn () callconv(.c) void = switch (cd.ctype.inner) {
             .func => .{ cd.ctype.inner.func, @ptrCast(cd.value) },
             .pointer => |p| blk: {
-                if (p.item.inner != .func) log.lua.err(vm, error.FfiCdataCallNotAFunction, "Attempt to call a non-function cdata", .{ .name = fn_name });
-                const stored = @as(*const ?*anyopaque, @ptrCast(@alignCast(cd.value))).*;
-                if (stored == null) log.lua.err(vm, error.FfiCdataCallNullFunction, "null function pointer", .{ .name = fn_name });
+                if (p.item.inner != .func) report.lua.err(vm, error.FfiCdataCallNotAFunction, "Attempt to call a non-function cdata", .{ .name = fn_name });
+                const stored = @as(*align(1) const ?*anyopaque, @ptrCast(cd.value)).*;
+                if (stored == null) report.lua.err(vm, error.FfiCdataCallNullFunction, "null function pointer", .{ .name = fn_name });
                 break :blk .{ p.item.inner.func, @ptrCast(stored.?) };
             },
-            else => log.lua.err(vm, error.FfiCdataCallNotAFunction, "Attempt to call a non-function cdata", .{ .name = fn_name }),
+            else => report.lua.err(vm, error.FfiCdataCallNotAFunction, "Attempt to call a non-function cdata", .{ .name = fn_name }),
         };
 
         const fixed = func.params.len;
         const got: usize = @intCast(vm.getTop() - 1);
 
         if (func.is_variadic) {
-            if (got < fixed) log.lua.err(vm, error.FfiCdataCallWrongNumberOfArguments, "Wrong number of arguments", .{ .expected = fixed, .got = got, .function = fn_name });
+            if (got < fixed) report.lua.err(vm, error.FfiCdataCallWrongNumberOfArguments, "Wrong number of arguments", .{ .expected = fixed, .got = got, .function = fn_name });
         } else {
-            if (got != fixed) log.lua.err(vm, error.FfiCdataCallWrongNumberOfArguments, "Wrong number of arguments", .{ .expected = fixed, .got = got, .function = fn_name });
+            if (got != fixed) report.lua.err(vm, error.FfiCdataCallWrongNumberOfArguments, "Wrong number of arguments", .{ .expected = fixed, .got = got, .function = fn_name });
         }
 
         var tmp_arena_instance = std.heap.ArenaAllocator.init(self.gpa);
@@ -3939,28 +4072,28 @@ const Ffi = struct {
         defer {
             if (arena_owned) tmp_arena_instance.deinit();
         }
-        const tmp_arena = tmp_arena_instance.allocator();
+        const tmp_arena_allocator = tmp_arena_instance.allocator();
 
         var arg_types: std.ArrayList(?*c.ffi_type) = .empty;
         var arg_values: std.ArrayList(?*anyopaque) = .empty;
 
         for (0..func.params.len) |i| {
-            arg_types.append(tmp_arena, func.params[i].type.getFfiType() catch |err| log.fatal(err, "Occured when getting ffi_type for parameter", .{ .function = fn_name })) catch |err| log.fatal(err, "Occured when adding ffi_type for parameter", .{ .function = fn_name });
+            arg_types.append(tmp_arena_allocator, func.params[i].type.getFfiType() catch |err| report.fatal(err, "Occured when getting ffi_type for parameter", .{ .function = fn_name })) catch |err| report.fatal(err, "Occured when adding ffi_type for parameter", .{ .function = fn_name });
             const lua_index: i32 = @intCast(i + 2);
             // ffi.call accepts only CData arguments (no plain Lua values).
             if (!CData.is(vm, lua_index)) {
                 tmp_arena_instance.deinit();
                 arena_owned = false;
-                log.lua.err(vm, error.FfiCallArgExpectedCData, "ffi.call argument must be a CData userdata", .{ .function = fn_name, .arg = i + 1, .lua_type = vm.typeOf(lua_index) });
+                report.lua.err(vm, error.FfiCallArgExpectedCData, "ffi.call argument must be a CData userdata", .{ .function = fn_name, .arg = i + 1, .lua_type = vm.typeOf(lua_index) });
             }
-            arg_values.append(tmp_arena, cFromLua(tmp_arena, vm, lua_index, func.params[i].type) catch |err| switch (err) {
+            arg_values.append(tmp_arena_allocator, cFromLua(tmp_arena_allocator, vm, lua_index, func.params[i].type) catch |err| switch (err) {
                 error.CFromLuaUnsupportedFfiType, error.ExpectedInteger, error.ExpectedNumber, error.ExpectedUserdata => {
                     tmp_arena_instance.deinit();
                     arena_owned = false;
-                    log.lua.err(vm, err, "Unexpected type for argument", .{ .function = fn_name });
+                    report.lua.err(vm, err, "Unexpected type for argument", .{ .function = fn_name });
                 },
-                error.OutOfMemory => log.fatal(err, "callback return conversion failed", .{ .function = fn_name }),
-            }) catch |err| log.fatal(err, "Occured when adding value for parameter", .{ .function = fn_name });
+                error.OutOfMemory => report.fatal(err, "callback return conversion failed", .{ .function = fn_name }),
+            }) catch |err| report.fatal(err, "Occured when adding value for parameter", .{ .function = fn_name });
         }
 
         if (func.is_variadic) {
@@ -3970,19 +4103,19 @@ const Ffi = struct {
                 if (!CData.is(vm, lua_index)) {
                     tmp_arena_instance.deinit();
                     arena_owned = false;
-                    log.lua.err(vm, error.FfiCallArgExpectedCData, "ffi.call argument must be a CData userdata", .{ .function = fn_name, .arg = i + 1, .lua_type = vm.typeOf(lua_index) });
+                    report.lua.err(vm, error.FfiCallArgExpectedCData, "ffi.call argument must be a CData userdata", .{ .function = fn_name, .arg = i + 1, .lua_type = vm.typeOf(lua_index) });
                 }
-                const vararg_type, const vararg_value = inferVarargTypeAndValue(tmp_arena, vm, lua_index) catch |err| {
+                const vararg_type, const vararg_value = inferVarargTypeAndValue(tmp_arena_allocator, vm, lua_index) catch |err| {
                     tmp_arena_instance.deinit();
                     arena_owned = false;
-                    log.lua.err(vm, err, "Occured when inferring variadic argument type and value", .{ .function = fn_name });
+                    report.lua.err(vm, err, "Occured when inferring variadic argument type and value", .{ .function = fn_name });
                 };
-                arg_types.append(tmp_arena, vararg_type) catch |err| log.fatal(err, "Occured when adding ffi_type for variadic argument", .{ .function = fn_name });
-                arg_values.append(tmp_arena, vararg_value) catch |err| log.fatal(err, "Occured when adding value for variadic argument", .{ .function = fn_name });
+                arg_types.append(tmp_arena_allocator, vararg_type) catch |err| report.fatal(err, "Occured when adding ffi_type for variadic argument", .{ .function = fn_name });
+                arg_values.append(tmp_arena_allocator, vararg_value) catch |err| report.fatal(err, "Occured when adding value for variadic argument", .{ .function = fn_name });
             }
         }
 
-        const ret_type = func.return_type.getFfiType() catch |err| log.fatal(err, "Occured when getting ffi_type for return type", .{ .function = fn_name });
+        const ret_type = func.return_type.getFfiType() catch |err| report.fatal(err, "Occured when getting ffi_type for return type", .{ .function = fn_name });
 
         var cif: c.ffi_cif = undefined;
         const status = if (func.is_variadic)
@@ -3992,11 +4125,12 @@ const Ffi = struct {
         if (status != c.FFI_OK) {
             tmp_arena_instance.deinit();
             arena_owned = false;
-            log.fatal(error.CdataCallFfiPrepCifFailed, "ffi_prep_cif failed", .{ .status = status, .function = fn_name });
+            report.fatal(error.CdataCallFfiPrepCifFailed, "ffi_prep_cif failed", .{ .status = status, .function = fn_name });
         }
 
         const ret_size = func.return_type.sizeOf();
         const ret_align = func.return_type.alignOf();
+        const arena_allocator = self.arena.allocator();
         const ret_ptr: ?*anyopaque = if (func.return_type.inner == .void)
             null
         else blk: {
@@ -4004,7 +4138,7 @@ const Ffi = struct {
             const alloc_size = @max(if (ret_size == 0) 1 else ret_size, min_abi_size);
             const abi_align: std.mem.Alignment = .fromByteUnits(@alignOf(c.ffi_arg));
             const alloc_align = std.mem.Alignment.max(ret_align, abi_align);
-            const bytes = allocAligned(self.arena, alloc_align, alloc_size) catch |err| log.fatal(err, "Occured when allocating return storage", .{ .function = fn_name });
+            const bytes = allocAligned(arena_allocator, alloc_align, alloc_size) catch |err| report.fatal(err, "Occured when allocating return storage", .{ .function = fn_name });
             @memset(bytes, 0);
             break :blk @ptrCast(bytes.ptr);
         };
@@ -4015,26 +4149,25 @@ const Ffi = struct {
         // Everything after it must preserve that value.
         c.ffi_call(&cif, fn_ptr, ret_ptr, if (got > 0) @ptrCast(arg_values.items) else null);
 
-        // Preserve the errno left by the C function across post-call cleanup.
-        // Deinit the temporary argument arena *before* the final restore so
-        // that any allocator activity in ArenaAllocator.deinit (or the
-        // underlying GPA) cannot clobber the value the C function left in
-        // errno.  The deferred deinit is then a no-op.
-        const errno_after_call = errnoSave();
+        // Snapshot the errno left by the C function, then keep libc and the
+        // mana snapshot in sync across post-call cleanup.  Deinit the
+        // temporary argument arena *before* the final publish so allocator
+        // activity cannot stick; the deferred deinit is then a no-op.
+        errnoSnapshotFromLibc();
         self.popPendingCallArena();
         tmp_arena_instance.deinit();
         arena_owned = false;
-        errnoRestore(errno_after_call);
+        errnoPublishSnapshot();
 
         if (func.return_type.inner == .void) return 0;
 
         // ret_cd allocation / push go through allocAligned (errno-safe) and
-        // the Lua stack; re-assert the post-call errno in case anything else
-        // touched it.
+        // the Lua stack; re-publish the snapshot in case anything else
+        // touched libc errno.
         var ret_cd: CData = undefined;
         ret_cd.init(func.return_type, ret_ptr.?);
         ret_cd.push(vm);
-        errnoRestore(errno_after_call);
+        errnoPublishSnapshot();
         return 1;
     }
 
@@ -4044,7 +4177,7 @@ const Ffi = struct {
             .array => |a| a.item,
             .vector => |v| v.item,
             .pointer => |p| p.item,
-            else => log.lua.err(vm, error.FfiCdataItemNotIndexable, "cdata is not an array, vector or pointer", .{ .type = @tagName(cd.ctype.inner) }),
+            else => report.lua.err(vm, error.FfiCdataItemNotIndexable, "cdata is not an array, vector or pointer", .{ .type = @tagName(cd.ctype.inner) }),
         };
 
         switch (cd.ctype.inner) {
@@ -4052,21 +4185,22 @@ const Ffi = struct {
                 // Fixed arrays use static len; incomplete arrays (VLA) use per-object vla_len when present.
                 const bound: ?u64 = if (a.len != 0) a.len else cd.vla_len;
                 if (bound) |len| {
-                    if (index < 0 or @as(u64, @intCast(index)) >= len) log.lua.err(vm, error.FfiCdataItemOutOfBounds, "cdata index out of bounds", .{ .index = index, .len = len });
+                    if (index < 0 or @as(u64, @intCast(index)) >= len) report.lua.err(vm, error.FfiCdataItemOutOfBounds, "cdata index out of bounds", .{ .index = index, .len = len });
                 }
             },
-            .vector => |v| if (index < 0 or @as(u64, @intCast(index)) >= v.len) log.lua.err(vm, error.FfiCdataItemOutOfBounds, "cdata index out of bounds", .{ .index = index, .len = v.len }),
+            .vector => |v| if (index < 0 or @as(u64, @intCast(index)) >= v.len) report.lua.err(vm, error.FfiCdataItemOutOfBounds, "cdata index out of bounds", .{ .index = index, .len = v.len }),
             else => {},
         }
 
         const item_size = item_ct.sizeOf();
-        if (item_size == 0) log.fatal(error.FfiCdataItemZeroSize, "cannot index zero-sized element type", .{});
+        if (item_size == 0) report.fatal(error.FfiCdataItemZeroSize, "cannot index zero-sized element type", .{});
 
         const base: [*]u8 = switch (cd.ctype.inner) {
             .array, .vector => @ptrCast(@constCast(cd.value)),
             .pointer => blk: {
-                const ptr = @as(*const ?*anyopaque, @ptrCast(@alignCast(cd.value))).*;
-                if (ptr == null) log.lua.err(vm, error.FfiCdataItemNullPointer, "cannot index a null pointer", .{});
+                // align(1): pointer cdata may be an interior view (e.g. array of pointers).
+                const ptr = @as(*align(1) const ?*anyopaque, @ptrCast(cd.value)).*;
+                if (ptr == null) report.lua.err(vm, error.FfiCdataItemNullPointer, "cannot index a null pointer", .{});
                 break :blk @ptrCast(@constCast(ptr.?));
             },
             else => unreachable,
@@ -4301,7 +4435,7 @@ const Ffi = struct {
                 } else |_| try writer.print("0x{x}", .{@intFromPtr(cd.value)});
             },
             .pointer, .null => {
-                const ptr_val = @as(*const ?*anyopaque, @ptrCast(@alignCast(cd.value))).*;
+                const ptr_val = @as(*align(1) const ?*anyopaque, @ptrCast(cd.value)).*;
                 const addr: usize = @intFromPtr(ptr_val);
                 if (addr == 0) {
                     try writer.writeAll("NULL");
@@ -4446,7 +4580,7 @@ const Ffi = struct {
     // A missing field in the exact metatable falls through to predicates so that
     // a type-specific __tostring does not block a global __add from a predicate.
     // True leaves the field on the stack; false leaves the stack unchanged.
-    fn getMetatypeField(vm: *zlua.Lua, cd: *const CData, name: [:0]const u8) bool {
+    fn getMetatypeField(self: @This(), vm: *zlua.Lua, cd: *const CData, name: [:0]const u8) bool {
         // 1. Exact per-CType metatable (only if the requested field is present)
         const exact_ref = cd.ctype.metatable_ref;
         if (exact_ref != 0 and exact_ref != zlua.no_ref) {
@@ -4460,7 +4594,7 @@ const Ffi = struct {
         }
 
         // 2. Predicate metatypes (first match that defines the field wins)
-        for (singleton.predicate_metatypes.items) |entry| {
+        for (self.predicate_metatypes.items) |entry| {
             if (entry.predicate_ref == 0 or entry.predicate_ref == zlua.no_ref) continue;
             if (entry.mt_ref == 0 or entry.mt_ref == zlua.no_ref) continue;
 
@@ -4498,14 +4632,13 @@ const Ffi = struct {
     }
 
     fn cdataToString(self: @This(), vm: *zlua.Lua) i32 {
-        _ = self;
         const ARG = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiCdataToStringMissingArg, "tostring expects a CData argument", .{});
-        if (!CData.is(vm, ARG)) log.lua.err(vm, error.FfiCdataToStringBadArg, "tostring expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiCdataToStringMissingArg, "tostring expects a CData argument", .{});
+        if (!CData.is(vm, ARG)) report.lua.err(vm, error.FfiCdataToStringBadArg, "tostring expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
 
-        const cd = vm.toUserdata(CData, ARG) catch |err| log.fatal(err, "Occured when getting CData userdata for __tostring", .{});
+        const cd = vm.toUserdata(CData, ARG) catch |err| report.fatal(err, "Occured when getting CData userdata for __tostring", .{});
 
-        if (getMetatypeField(vm, cd, "__tostring")) {
+        if (self.getMetatypeField(vm, cd, "__tostring")) {
             if (vm.typeOf(-1) == .function) {
                 vm.pushValue(ARG);
                 vm.call(.{ .args = 1, .results = 1 });
@@ -4522,15 +4655,14 @@ const Ffi = struct {
 
     // CData.__index: use metatype __index (function call or table index).
     fn cdataIndex(self: @This(), vm: *zlua.Lua) i32 {
-        _ = self;
         const CDATA = 1;
         const KEY = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiCdataIndexMissingArgs, "cdata __index expects a CData and a key", .{});
-        if (!CData.is(vm, CDATA)) log.lua.err(vm, error.FfiCdataIndexExpectedCData, "cdata __index first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiCdataIndexMissingArgs, "cdata __index expects a CData and a key", .{});
+        if (!CData.is(vm, CDATA)) report.lua.err(vm, error.FfiCdataIndexExpectedCData, "cdata __index first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
 
-        const cd = vm.toUserdata(CData, CDATA) catch |err| log.fatal(err, "Occured when getting CData userdata for __index", .{});
+        const cd = vm.toUserdata(CData, CDATA) catch |err| report.fatal(err, "Occured when getting CData userdata for __index", .{});
 
-        if (getMetatypeField(vm, cd, "__index")) {
+        if (self.getMetatypeField(vm, cd, "__index")) {
             if (vm.typeOf(-1) == .function) {
                 vm.pushValue(CDATA);
                 vm.pushValue(KEY);
@@ -4544,21 +4676,20 @@ const Ffi = struct {
             }
             vm.pop(1);
         }
-        log.lua.err(vm, error.FfiCdataIndexNoMetamethod, "no metatype __index for cdata", .{ .type = @tagName(cd.ctype.inner) });
+        report.lua.err(vm, error.FfiCdataIndexNoMetamethod, "no metatype __index for cdata", .{ .type = @tagName(cd.ctype.inner) });
     }
 
     // CData.__newindex: use metatype __newindex (function call or table store).
     fn cdataNewIndex(self: @This(), vm: *zlua.Lua) i32 {
-        _ = self;
         const CDATA = 1;
         const KEY = 2;
         const VALUE = 3;
-        if (vm.getTop() < 3) log.lua.err(vm, error.FfiCdataNewIndexMissingArgs, "cdata __newindex expects a CData, a key and a value", .{});
-        if (!CData.is(vm, CDATA)) log.lua.err(vm, error.FfiCdataNewIndexExpectedCData, "cdata __newindex first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
+        if (vm.getTop() < 3) report.lua.err(vm, error.FfiCdataNewIndexMissingArgs, "cdata __newindex expects a CData, a key and a value", .{});
+        if (!CData.is(vm, CDATA)) report.lua.err(vm, error.FfiCdataNewIndexExpectedCData, "cdata __newindex first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
 
-        const cd = vm.toUserdata(CData, CDATA) catch |err| log.fatal(err, "Occured when getting CData userdata for __newindex", .{});
+        const cd = vm.toUserdata(CData, CDATA) catch |err| report.fatal(err, "Occured when getting CData userdata for __newindex", .{});
 
-        if (getMetatypeField(vm, cd, "__newindex")) {
+        if (self.getMetatypeField(vm, cd, "__newindex")) {
             if (vm.typeOf(-1) == .function) {
                 vm.pushValue(CDATA);
                 vm.pushValue(KEY);
@@ -4574,7 +4705,7 @@ const Ffi = struct {
             }
             vm.pop(1);
         }
-        log.lua.err(vm, error.FfiCdataNewIndexNoMetamethod, "no metatype __newindex for cdata", .{ .type = @tagName(cd.ctype.inner) });
+        report.lua.err(vm, error.FfiCdataNewIndexNoMetamethod, "no metatype __newindex for cdata", .{ .type = @tagName(cd.ctype.inner) });
     }
 
     const BinaryOp = enum { __add, __sub, __mul, __div, __mod, __pow, __concat, __eq, __lt, __le, __band, __bor, __bxor, __shl, __shr };
@@ -4582,15 +4713,14 @@ const Ffi = struct {
     // Call metatype binary op (__add, __eq, ...). Missing __eq falls back to identity;
     // other missing operators raise.
     fn cdataBinaryOp(self: @This(), vm: *zlua.Lua, op: BinaryOp) i32 {
-        _ = self;
         const A = 1;
         const B = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiCdataBinOpMissingArgs, "cdata binary operator expects two arguments", .{ .op = op });
-        if (!CData.is(vm, A)) log.lua.err(vm, error.FfiCdataBinOpExpectedCData, "cdata binary operator first argument expects a CData userdata", .{ .op = op, .lua_type = vm.typeOf(A) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiCdataBinOpMissingArgs, "cdata binary operator expects two arguments", .{ .op = op });
+        if (!CData.is(vm, A)) report.lua.err(vm, error.FfiCdataBinOpExpectedCData, "cdata binary operator first argument expects a CData userdata", .{ .op = op, .lua_type = vm.typeOf(A) });
 
-        const cd = vm.toUserdata(CData, A) catch |err| log.fatal(err, "Occured when getting CData userdata for binary op", .{});
+        const cd = vm.toUserdata(CData, A) catch |err| report.fatal(err, "Occured when getting CData userdata for binary op", .{});
 
-        if (getMetatypeField(vm, cd, @tagName(op))) {
+        if (self.getMetatypeField(vm, cd, @tagName(op))) {
             if (vm.typeOf(-1) == .function) {
                 vm.pushValue(A);
                 vm.pushValue(B);
@@ -4606,21 +4736,20 @@ const Ffi = struct {
             return 1;
         }
 
-        log.lua.err(vm, error.FfiCdataBinOpNoMetamethod, "no metatype metamethod for cdata binary operator", .{ .op = op, .type = @tagName(cd.ctype.inner) });
+        report.lua.err(vm, error.FfiCdataBinOpNoMetamethod, "no metatype metamethod for cdata binary operator", .{ .op = op, .type = @tagName(cd.ctype.inner) });
     }
 
     // Call metatype unary op (__unm, __len, __bnot).
     const UnaryOp = enum { __len, __unm, __bnot };
 
     fn cdataUnaryOp(self: @This(), vm: *zlua.Lua, op: UnaryOp) i32 {
-        _ = self;
         const A = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiCdataUnaryOpMissingArgs, "cdata unary operator expects one argument", .{ .op = op });
-        if (!CData.is(vm, A)) log.lua.err(vm, error.FfiCdataUnaryOpExpectedCData, "cdata unary operator expects a CData userdata", .{ .op = op, .lua_type = vm.typeOf(A) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiCdataUnaryOpMissingArgs, "cdata unary operator expects one argument", .{ .op = op });
+        if (!CData.is(vm, A)) report.lua.err(vm, error.FfiCdataUnaryOpExpectedCData, "cdata unary operator expects a CData userdata", .{ .op = op, .lua_type = vm.typeOf(A) });
 
-        const cd = vm.toUserdata(CData, A) catch |err| log.fatal(err, "Occured when getting CData userdata for unary op", .{});
+        const cd = vm.toUserdata(CData, A) catch |err| report.fatal(err, "Occured when getting CData userdata for unary op", .{});
 
-        if (getMetatypeField(vm, cd, @tagName(op))) {
+        if (self.getMetatypeField(vm, cd, @tagName(op))) {
             if (vm.typeOf(-1) == .function) {
                 vm.pushValue(A);
                 vm.call(.{ .args = 1, .results = 1 });
@@ -4639,19 +4768,18 @@ const Ffi = struct {
             }
         }
 
-        log.lua.err(vm, error.FfiCdataUnaryOpNoMetamethod, "no metatype metamethod for cdata unary operator", .{ .op = op, .type = @tagName(cd.ctype.inner) });
+        report.lua.err(vm, error.FfiCdataUnaryOpNoMetamethod, "no metatype metamethod for cdata unary operator", .{ .op = op, .type = @tagName(cd.ctype.inner) });
     }
 
     // CData.__call: invoke metatype __call with the original arguments.
     fn cdataCall(self: @This(), vm: *zlua.Lua) i32 {
-        _ = self;
         const CDATA = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiCdataCallMissingArgs, "cdata __call expects a CData", .{});
-        if (!CData.is(vm, CDATA)) log.lua.err(vm, error.FfiCdataCallExpectedCData, "cdata __call first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiCdataCallMissingArgs, "cdata __call expects a CData", .{});
+        if (!CData.is(vm, CDATA)) report.lua.err(vm, error.FfiCdataCallExpectedCData, "cdata __call first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
 
-        const cd = vm.toUserdata(CData, CDATA) catch |err| log.fatal(err, "Occured when getting CData userdata for __call", .{});
+        const cd = vm.toUserdata(CData, CDATA) catch |err| report.fatal(err, "Occured when getting CData userdata for __call", .{});
 
-        if (getMetatypeField(vm, cd, "__call")) {
+        if (self.getMetatypeField(vm, cd, "__call")) {
             if (vm.typeOf(-1) == .function) {
                 // Stack: [cd, arg1, ..., argN, __call]
                 // Want:  [__call, cd, arg1, ..., argN]
@@ -4663,31 +4791,101 @@ const Ffi = struct {
             }
             vm.pop(1);
         }
-        log.lua.err(vm, error.FfiCdataCallNoMetamethod, "no metatype __call for cdata", .{ .type = @tagName(cd.ctype.inner) });
+        report.lua.err(vm, error.FfiCdataCallNoMetamethod, "no metatype __call for cdata", .{ .type = @tagName(cd.ctype.inner) });
+    }
+
+    fn pushArgFromC(self: *@This(), arena_allocator: std.mem.Allocator, vm: *zlua.Lua, ct: *CType, arg_storage: *anyopaque) void {
+        var storage: Storage = undefined;
+        switch (ct.inner) {
+            .int => |i| switch (i) {
+                .char, .schar => storage.sint = @as(*const i8, @ptrCast(@alignCast(arg_storage))).*,
+                .short => storage.sint = @as(*const i16, @ptrCast(@alignCast(arg_storage))).*,
+                .int => storage.sint = @as(*const i32, @ptrCast(@alignCast(arg_storage))).*,
+                .long => storage.sint = @as(*const c_long, @ptrCast(@alignCast(arg_storage))).*,
+                .long_long => storage.i64 = @as(*const i64, @ptrCast(@alignCast(arg_storage))).*,
+                .uchar => storage.uint = @as(*const u8, @ptrCast(arg_storage)).*,
+                .ushort => storage.uint = @as(*const u16, @ptrCast(@alignCast(arg_storage))).*,
+                .uint => storage.uint = @as(*const u32, @ptrCast(@alignCast(arg_storage))).*,
+                .ulong => storage.uint = @as(*const c_ulong, @ptrCast(@alignCast(arg_storage))).*,
+                .ulong_long => storage.u64 = @as(*const u64, @ptrCast(@alignCast(arg_storage))).*,
+                else => {
+                    self.freeAllPendingCallArenas();
+                    report.lua.err(vm, error.FfiCallbackUnsupportedType, "unsupported callback arg int", .{});
+                },
+            },
+            .float => |f| switch (f) {
+                .float => storage.f32 = @as(*const f32, @ptrCast(@alignCast(arg_storage))).*,
+                .double => storage.f64 = @as(*const f64, @ptrCast(@alignCast(arg_storage))).*,
+                .long_double => storage.ld = @as(*const c_longdouble, @ptrCast(@alignCast(arg_storage))).*,
+                else => {},
+            },
+            .bool => storage.uint = if (@as(*const u8, @ptrCast(arg_storage)).* != 0) 1 else 0,
+            .pointer, .null => {
+                const p = @as(*const ?*anyopaque, @ptrCast(@alignCast(arg_storage))).*;
+                storage.ptr = p;
+                var cd: CData = undefined;
+                const ptr_storage = arena_allocator.create(?*anyopaque) catch |err| report.fatal(err, "callback pointer arg storage allocation failed", .{});
+                ptr_storage.* = p;
+                cd.init(ct, @ptrCast(ptr_storage));
+                cd.push(vm);
+                return;
+            },
+            .@"struct", .@"union", .array => {
+                const size = ct.sizeOf();
+                const alignment = ct.alignOf();
+
+                const src: [*]const u8 = @ptrCast(arg_storage);
+
+                const buf = allocAligned(arena_allocator, alignment, if (size == 0) 1 else size) catch |err| report.fatal(err, "callback aggregate arg allocation failed", .{});
+                if (size > 0) @memcpy(buf[0..size], src[0..size]);
+
+                var cd: CData = undefined;
+                cd.init(ct, buf.ptr);
+                cd.push(vm);
+                return;
+            },
+            // Opaque va_list handle: libffi delivers a pointer value (see getFfiType).
+            // Store the handle itself in arena-backed cdata for the Lua side.
+            .va_list => {
+                const p = @as(*const ?*anyopaque, @ptrCast(@alignCast(arg_storage))).*;
+                const ptr_storage = arena_allocator.create(?*anyopaque) catch |err| report.fatal(err, "callback va_list arg storage allocation failed", .{});
+                ptr_storage.* = p;
+                var cd: CData = undefined;
+                cd.init(ct, @ptrCast(ptr_storage));
+                cd.push(vm);
+                return;
+            },
+            else => {
+                self.freeAllPendingCallArenas();
+                report.lua.err(vm, error.FfiCallbackUnsupportedType, "unsupported callback arg type", .{ .type = @tagName(ct.inner) });
+            },
+        }
+        luaFromC(arena_allocator, vm, ct, &storage);
     }
 
     fn createCallback(self: *@This(), vm: *zlua.Lua, func_ct: *CType, lua_fn_index: i32) !*Callback {
         const func = func_ct.inner.func;
 
-        if (func.is_variadic) log.lua.err(vm, error.FfiCallbackVariadicUnsupported, "callbacks with a variadic C signature are not supported", .{});
+        if (func.is_variadic) report.lua.err(vm, error.FfiCallbackVariadicUnsupported, "callbacks with a variadic C signature are not supported", .{});
 
         vm.pushValue(lua_fn_index);
         const r = vm.ref(zlua.registry_index);
-        if (r == zlua.ref_nil or r == zlua.no_ref) log.fatal(error.FfiCallbackRefFailed, "failed to ref Lua callback", .{});
+        if (r == zlua.ref_nil or r == zlua.no_ref) report.fatal(error.FfiCallbackRefFailed, "failed to ref Lua callback", .{});
 
-        const arg_ffi = try self.arena.alloc(?*c.ffi_type, func.params.len);
-        for (func.params, 0..) |p, i| arg_ffi[i] = p.type.getFfiType() catch |err| log.fatal(err, "callback param ffi_type", .{});
-        const ret_ffi = func.return_type.getFfiType() catch |err| log.fatal(err, "callback return ffi_type", .{});
+        const arena_allocator = self.arena.allocator();
+        const arg_ffi = try arena_allocator.alloc(?*c.ffi_type, func.params.len);
+        for (func.params, 0..) |p, i| arg_ffi[i] = p.type.getFfiType() catch |err| report.fatal(err, "callback param ffi_type", .{});
+        const ret_ffi = func.return_type.getFfiType() catch |err| report.fatal(err, "callback return ffi_type", .{});
 
         var cif: c.ffi_cif = undefined;
         const st = c.ffi_prep_cif(&cif, c.FFI_DEFAULT_ABI, @intCast(func.params.len), ret_ffi, if (func.params.len > 0) @ptrCast(arg_ffi.ptr) else null);
-        if (st != c.FFI_OK) log.fatal(error.FfiCallbackPrepCif, "ffi_prep_cif failed", .{ .status = st });
+        if (st != c.FFI_OK) report.fatal(error.FfiCallbackPrepCif, "ffi_prep_cif failed", .{ .status = st });
 
         var code: ?*anyopaque = null;
         const closure_mem = c.ffi_closure_alloc(@sizeOf(c.ffi_closure), &code);
-        if (closure_mem == null or code == null) log.fatal(error.FfiCallbackAlloc, "ffi_closure_alloc failed", .{});
+        if (closure_mem == null or code == null) report.fatal(error.FfiCallbackAlloc, "ffi_closure_alloc failed", .{});
 
-        const cb = try self.arena.create(Callback);
+        const cb = try arena_allocator.create(Callback);
         cb.* = .{
             .cif = cif,
             .arg_ffi_types = arg_ffi,
@@ -4696,13 +4894,14 @@ const Ffi = struct {
             .func_ct = func_ct.retain(),
             .lua_ref = r,
             .vm = vm,
+            .ffi = self,
         };
 
         const pst = c.ffi_prep_closure_loc(cb.closure, &cb.cif, callLuaCallback, cb, cb.code);
-        if (pst != c.FFI_OK) log.fatal(error.FfiCallbackPrepClosure, "ffi_prep_closure_loc failed", .{ .status = pst });
+        if (pst != c.FFI_OK) report.fatal(error.FfiCallbackPrepClosure, "ffi_prep_closure_loc failed", .{ .status = pst });
 
         // Track for Ffi.deinit to free the closure / residual func_ct refs.
-        self.callbacks.append(self.gpa, cb) catch |err| log.fatal(err, "callback list append failed", .{});
+        self.callbacks.append(self.gpa, cb) catch |err| report.fatal(err, "callback list append failed", .{});
 
         return cb;
     }
@@ -4712,16 +4911,17 @@ const Ffi = struct {
         const INIT = 2;
         const alignment = ct.alignOf();
         const size = ct.sizeOf();
-        if (size == 0) log.fatal(error.PushScalarConvertedZeroSize, "cannot convert to type with zero size", .{});
+        if (size == 0) report.fatal(error.PushScalarConvertedZeroSize, "cannot convert to type with zero size", .{});
 
-        const mem = allocAligned(self.arena, alignment, size) catch |err| log.fatal(err, "Occured when allocating memory for conversion", .{});
+        const arena_allocator = self.arena.allocator();
+        const mem = allocAligned(arena_allocator, alignment, size) catch |err| report.fatal(err, "Occured when allocating memory for conversion", .{});
         @memset(mem, 0);
 
         switch (vm.typeOf(INIT)) {
             .number => {
                 switch (ct.inner) {
                     .float => |df| {
-                        const f = vm.toNumber(INIT) catch |err| log.fatal(err, "Occured when reading number for conversion", .{});
+                        const f = vm.toNumber(INIT) catch |err| report.fatal(err, "Occured when reading number for conversion", .{});
                         switch (df) {
                             .float => @as(*align(1) f32, @ptrCast(mem.ptr)).* = @floatCast(f),
                             .double => @as(*align(1) f64, @ptrCast(mem.ptr)).* = f,
@@ -4733,7 +4933,7 @@ const Ffi = struct {
                     // (truncate toward zero). Needed for ffi.int_from_float etc.
                     else => {
                         const n: i64 = if (vm.toInteger(INIT)) |i| i else |_| blk: {
-                            const f = vm.toNumber(INIT) catch |err| log.fatal(err, "Occured when reading number for conversion", .{});
+                            const f = vm.toNumber(INIT) catch |err| report.fatal(err, "Occured when reading number for conversion", .{});
                             // Saturate out-of-range / non-finite instead of @intFromFloat panic.
                             if (std.math.isNan(f)) break :blk 0;
                             if (f >= @as(f64, @floatFromInt(std.math.maxInt(i64)))) break :blk std.math.maxInt(i64);
@@ -4773,7 +4973,7 @@ const Ffi = struct {
                             std.mem.writeInt(i16, mem[0..2], @truncate(n), .native);
                         } else mem[0] = @as(u8, @truncate(@as(u64, @bitCast(n))));
                     },
-                    else => log.lua.err(vm, error.CFromLuaUnsupportedFfiType, "boolean conversion only supports integer, bool, enum, or float destinations", .{ .type = @tagName(ct.inner) }),
+                    else => report.lua.err(vm, error.CFromLuaUnsupportedFfiType, "boolean conversion only supports integer, bool, enum, or float destinations", .{ .type = @tagName(ct.inner) }),
                 }
             },
             .userdata => if (vm.toUserdata(CData, INIT) catch null) |src_cd| {
@@ -4783,10 +4983,10 @@ const Ffi = struct {
                 // unsupported, surface an error so the caller uses the right
                 // explicit converter (or ffi.bit_cast for pure reinterprets).
                 if (!tryCastScalarCData(ct, src_cd, mem)) {
-                    log.lua.err(vm, error.CFromLuaUnsupportedFfiType, "unsupported scalar conversion between cdata kinds; use ffi.int_cast / ffi.float_cast / ffi.bit_cast / etc.", .{ .src = @tagName(src_cd.ctype.inner), .dst = @tagName(ct.inner) });
+                    report.lua.err(vm, error.CFromLuaUnsupportedFfiType, "unsupported scalar conversion between cdata kinds; use ffi.int_cast / ffi.float_cast / ffi.bit_cast / etc.", .{ .src = @tagName(src_cd.ctype.inner), .dst = @tagName(ct.inner) });
                 }
-            } else log.lua.err(vm, error.CFromLuaUnsupportedFfiType, "scalar conversion expects a CData userdata, number, or boolean", .{ .lua_type = vm.typeOf(INIT) }),
-            else => log.lua.err(vm, error.CFromLuaUnsupportedFfiType, "scalar conversion expects a CData userdata, number, or boolean", .{ .lua_type = vm.typeOf(INIT) }),
+            } else report.lua.err(vm, error.CFromLuaUnsupportedFfiType, "scalar conversion expects a CData userdata, number, or boolean", .{ .lua_type = vm.typeOf(INIT) }),
+            else => report.lua.err(vm, error.CFromLuaUnsupportedFfiType, "scalar conversion expects a CData userdata, number, or boolean", .{ .lua_type = vm.typeOf(INIT) }),
         }
 
         var cd: CData = undefined;
@@ -4811,7 +5011,7 @@ const Ffi = struct {
 
     fn ensureInt64CType(self: *@This()) *CType {
         if (self.ct_int64) |ct| return ct;
-        const ct = self.gpa.create(CType) catch |err| log.fatal(err, "alloc int64_t CType", .{});
+        const ct = self.gpa.create(CType) catch |err| report.fatal(err, "alloc int64_t CType", .{});
         ct.* = .{
             .gpa = self.gpa,
             .inner = .{ .int = .long_long },
@@ -4819,14 +5019,14 @@ const Ffi = struct {
             .metatable_ref = 0,
             .ref_count = 1,
         };
-        self.orphan_ctypes.append(self.gpa, ct) catch |err| log.fatal(err, "orphan_ctypes append int64", .{});
+        self.orphan_ctypes.append(self.gpa, ct) catch |err| report.fatal(err, "orphan_ctypes append int64", .{});
         self.ct_int64 = ct;
         return ct;
     }
 
     fn ensureUint64CType(self: *@This()) *CType {
         if (self.ct_uint64) |ct| return ct;
-        const ct = self.gpa.create(CType) catch |err| log.fatal(err, "alloc uint64_t CType", .{});
+        const ct = self.gpa.create(CType) catch |err| report.fatal(err, "alloc uint64_t CType", .{});
         ct.* = .{
             .gpa = self.gpa,
             .inner = .{ .int = .ulong_long },
@@ -4834,7 +5034,7 @@ const Ffi = struct {
             .metatable_ref = 0,
             .ref_count = 1,
         };
-        self.orphan_ctypes.append(self.gpa, ct) catch |err| log.fatal(err, "orphan_ctypes append uint64", .{});
+        self.orphan_ctypes.append(self.gpa, ct) catch |err| report.fatal(err, "orphan_ctypes append uint64", .{});
         self.ct_uint64 = ct;
         return ct;
     }
@@ -4842,7 +5042,7 @@ const Ffi = struct {
     // void CType used as the pointee of ffi.NULL (void *).
     fn ensureVoidCType(self: *@This()) *CType {
         if (self.ct_void) |ct| return ct;
-        const ct = self.gpa.create(CType) catch |err| log.fatal(err, "alloc void CType", .{});
+        const ct = self.gpa.create(CType) catch |err| report.fatal(err, "alloc void CType", .{});
         ct.* = .{
             .gpa = self.gpa,
             .inner = .void,
@@ -4850,7 +5050,7 @@ const Ffi = struct {
             .metatable_ref = 0,
             .ref_count = 1,
         };
-        self.orphan_ctypes.append(self.gpa, ct) catch |err| log.fatal(err, "orphan_ctypes append void", .{});
+        self.orphan_ctypes.append(self.gpa, ct) catch |err| report.fatal(err, "orphan_ctypes append void", .{});
         self.ct_void = ct;
         return ct;
     }
@@ -4859,7 +5059,7 @@ const Ffi = struct {
     fn ensureVoidPtrCType(self: *@This()) *CType {
         if (self.ct_void_ptr) |ct| return ct;
         const void_ct = self.ensureVoidCType();
-        const ct = self.gpa.create(CType) catch |err| log.fatal(err, "alloc void* CType", .{});
+        const ct = self.gpa.create(CType) catch |err| report.fatal(err, "alloc void* CType", .{});
         ct.* = .{
             .gpa = self.gpa,
             .inner = .{
@@ -4873,7 +5073,7 @@ const Ffi = struct {
             .metatable_ref = 0,
             .ref_count = 1,
         };
-        self.orphan_ctypes.append(self.gpa, ct) catch |err| log.fatal(err, "orphan_ctypes append void*", .{});
+        self.orphan_ctypes.append(self.gpa, ct) catch |err| report.fatal(err, "orphan_ctypes append void*", .{});
         self.ct_void_ptr = ct;
         return ct;
     }
@@ -4881,7 +5081,8 @@ const Ffi = struct {
     // Push a null void* cdata (the explicit ffi.NULL value) onto the Lua stack.
     fn pushNullVoidPtr(self: *@This(), vm: *zlua.Lua) void {
         const ct = self.ensureVoidPtrCType();
-        const ptr_storage = self.arena.create(?*anyopaque) catch |err| log.fatal(err, "alloc ffi.NULL storage", .{});
+        const arena_allocator = self.arena.allocator();
+        const ptr_storage = arena_allocator.create(?*anyopaque) catch |err| report.fatal(err, "alloc ffi.NULL storage", .{});
         ptr_storage.* = null;
         var cd: CData = undefined;
         cd.init(ct, @ptrCast(ptr_storage));
@@ -4909,35 +5110,36 @@ const Ffi = struct {
 
     // Read operand as i64: only matching int64_t / long long cdata (no Lua numbers).
     fn readI64Operand(vm: *zlua.Lua, index: i32) i64 {
-        if (!CData.is(vm, index)) log.lua.err(vm, error.FfiInt64ExpectedInt64, "int64* expects int64_t / long long cdata", .{ .lua_type = vm.typeOf(index) });
-        const cd = vm.toUserdata(CData, index) catch |err| log.fatal(err, "readI64Operand CData", .{});
+        if (!CData.is(vm, index)) report.lua.err(vm, error.FfiInt64ExpectedInt64, "int64* expects int64_t / long long cdata", .{ .lua_type = vm.typeOf(index) });
+        const cd = vm.toUserdata(CData, index) catch |err| report.fatal(err, "readI64Operand CData", .{});
         switch (cd.ctype.inner) {
             .int => |si| {
-                if (!isSigned64Kind(si)) log.lua.err(vm, error.FfiInt64ExpectedInt64, "int64* expects int64_t / long long cdata", .{ .type = @tagName(si) });
-                return readCDataInteger(cd, si) catch |err| log.fatal(err, "readI64Operand integer", .{});
+                if (!isSigned64Kind(si)) report.lua.err(vm, error.FfiInt64ExpectedInt64, "int64* expects int64_t / long long cdata", .{ .type = @tagName(si) });
+                return readCDataInteger(cd, si) catch |err| report.fatal(err, "readI64Operand integer", .{});
             },
-            else => log.lua.err(vm, error.FfiInt64ExpectedInt64, "int64* expects int64_t / long long cdata", .{ .type = @tagName(cd.ctype.inner) }),
+            else => report.lua.err(vm, error.FfiInt64ExpectedInt64, "int64* expects int64_t / long long cdata", .{ .type = @tagName(cd.ctype.inner) }),
         }
     }
 
     // Read operand as u64: only matching uint64_t / unsigned long long cdata
     // (no Lua numbers).
     fn readU64Operand(vm: *zlua.Lua, index: i32) u64 {
-        if (!CData.is(vm, index)) log.lua.err(vm, error.FfiUint64ExpectedUint64, "uint64* expects uint64_t / unsigned long long cdata", .{ .lua_type = vm.typeOf(index) });
-        const cd = vm.toUserdata(CData, index) catch |err| log.fatal(err, "readU64Operand CData", .{});
+        if (!CData.is(vm, index)) report.lua.err(vm, error.FfiUint64ExpectedUint64, "uint64* expects uint64_t / unsigned long long cdata", .{ .lua_type = vm.typeOf(index) });
+        const cd = vm.toUserdata(CData, index) catch |err| report.fatal(err, "readU64Operand CData", .{});
         switch (cd.ctype.inner) {
             .int => |si| {
-                if (!isUnsigned64Kind(si)) log.lua.err(vm, error.FfiUint64ExpectedUint64, "uint64* expects uint64_t / unsigned long long cdata", .{ .type = @tagName(si) });
-                const bits: i64 = readCDataInteger(cd, si) catch |err| log.fatal(err, "readU64Operand integer", .{});
+                if (!isUnsigned64Kind(si)) report.lua.err(vm, error.FfiUint64ExpectedUint64, "uint64* expects uint64_t / unsigned long long cdata", .{ .type = @tagName(si) });
+                const bits: i64 = readCDataInteger(cd, si) catch |err| report.fatal(err, "readU64Operand integer", .{});
                 return @bitCast(bits);
             },
-            else => log.lua.err(vm, error.FfiUint64ExpectedUint64, "uint64* expects uint64_t / unsigned long long cdata", .{ .type = @tagName(cd.ctype.inner) }),
+            else => report.lua.err(vm, error.FfiUint64ExpectedUint64, "uint64* expects uint64_t / unsigned long long cdata", .{ .type = @tagName(cd.ctype.inner) }),
         }
     }
 
     fn pushI64Result(self: *@This(), vm: *zlua.Lua, value: i64) i32 {
         const ct = self.ensureInt64CType();
-        const mem = allocAligned(self.arena, .@"8", 8) catch |err| log.fatal(err, "alloc int64 result", .{});
+        const arena_allocator = self.arena.allocator();
+        const mem = allocAligned(arena_allocator, .@"8", 8) catch |err| report.fatal(err, "alloc int64 result", .{});
         std.mem.writeInt(i64, mem[0..8], value, .native);
         var cd: CData = undefined;
         cd.init(ct, mem.ptr);
@@ -4947,7 +5149,8 @@ const Ffi = struct {
 
     fn pushU64Result(self: *@This(), vm: *zlua.Lua, value: u64) i32 {
         const ct = self.ensureUint64CType();
-        const mem = allocAligned(self.arena, .@"8", 8) catch |err| log.fatal(err, "alloc uint64 result", .{});
+        const arena_allocator = self.arena.allocator();
+        const mem = allocAligned(arena_allocator, .@"8", 8) catch |err| report.fatal(err, "alloc uint64 result", .{});
         std.mem.writeInt(u64, mem[0..8], value, .native);
         var cd: CData = undefined;
         cd.init(ct, mem.ptr);
@@ -4957,59 +5160,59 @@ const Ffi = struct {
 
     // ---- signed family ----
 
-    pub fn int64_add(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiInt64MissingArgs, "int64_add expects two operands", .{});
+    pub fn int64Add(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiInt64MissingArgs, "int64_add expects two operands", .{});
         const a = readI64Operand(vm, 1);
         const b = readI64Operand(vm, 2);
         return self.pushI64Result(vm, a +% b);
     }
 
-    pub fn int64_sub(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiInt64MissingArgs, "int64_sub expects two operands", .{});
+    pub fn int64Sub(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiInt64MissingArgs, "int64_sub expects two operands", .{});
         const a = readI64Operand(vm, 1);
         const b = readI64Operand(vm, 2);
         return self.pushI64Result(vm, a -% b);
     }
 
-    pub fn int64_mul(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiInt64MissingArgs, "int64_mul expects two operands", .{});
+    pub fn int64Mul(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiInt64MissingArgs, "int64_mul expects two operands", .{});
         const a = readI64Operand(vm, 1);
         const b = readI64Operand(vm, 2);
         return self.pushI64Result(vm, a *% b);
     }
 
-    pub fn int64_div(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiInt64MissingArgs, "int64_div expects two operands", .{});
+    pub fn int64Div(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiInt64MissingArgs, "int64_div expects two operands", .{});
         const a = readI64Operand(vm, 1);
         const b = readI64Operand(vm, 2);
-        if (b == 0) log.lua.err(vm, error.FfiInt64DivByZero, "int64_div: division by zero", .{});
+        if (b == 0) report.lua.err(vm, error.FfiInt64DivByZero, "int64_div: division by zero", .{});
         // Match C99 / LuaJIT: toward-zero division.  INT64_MIN / -1 is
         // undefined in C; we wrap to INT64_MIN (two's-complement overflow).
         if (a == std.math.minInt(i64) and b == -1) return self.pushI64Result(vm, std.math.minInt(i64));
         return self.pushI64Result(vm, @divTrunc(a, b));
     }
 
-    pub fn int64_mod(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiInt64MissingArgs, "int64_mod expects two operands", .{});
+    pub fn int64Mod(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiInt64MissingArgs, "int64_mod expects two operands", .{});
         const a = readI64Operand(vm, 1);
         const b = readI64Operand(vm, 2);
-        if (b == 0) log.lua.err(vm, error.FfiInt64DivByZero, "int64_mod: division by zero", .{});
+        if (b == 0) report.lua.err(vm, error.FfiInt64DivByZero, "int64_mod: division by zero", .{});
         if (a == std.math.minInt(i64) and b == -1) return self.pushI64Result(vm, 0);
         return self.pushI64Result(vm, @rem(a, b));
     }
 
-    pub fn int64_unm(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiInt64MissingArgs, "int64_unm expects one operand", .{});
+    pub fn int64Unm(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiInt64MissingArgs, "int64_unm expects one operand", .{});
         const a = readI64Operand(vm, 1);
         // -INT64_MIN wraps to itself under two's-complement.
         return self.pushI64Result(vm, -%a);
     }
 
-    pub fn int64_pow(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiInt64MissingArgs, "int64_pow expects two operands", .{});
+    pub fn int64Pow(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiInt64MissingArgs, "int64_pow expects two operands", .{});
         const base = readI64Operand(vm, 1);
         const exp = readI64Operand(vm, 2);
-        if (exp < 0) log.lua.err(vm, error.FfiInt64NegativeExponent, "int64_pow: negative exponent is not defined for integers", .{});
+        if (exp < 0) report.lua.err(vm, error.FfiInt64NegativeExponent, "int64_pow: negative exponent is not defined for integers", .{});
         // Binary exponentiation with wrapping mul.
         var result: i64 = 1;
         var b = base;
@@ -5022,27 +5225,27 @@ const Ffi = struct {
         return self.pushI64Result(vm, result);
     }
 
-    pub fn int64_eq(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn int64Eq(self: *@This(), vm: *zlua.Lua) i32 {
         _ = self;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiInt64MissingArgs, "int64_eq expects two operands", .{});
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiInt64MissingArgs, "int64_eq expects two operands", .{});
         const a = readI64Operand(vm, 1);
         const b = readI64Operand(vm, 2);
         vm.pushBoolean(a == b);
         return 1;
     }
 
-    pub fn int64_lt(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn int64Lt(self: *@This(), vm: *zlua.Lua) i32 {
         _ = self;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiInt64MissingArgs, "int64_lt expects two operands", .{});
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiInt64MissingArgs, "int64_lt expects two operands", .{});
         const a = readI64Operand(vm, 1);
         const b = readI64Operand(vm, 2);
         vm.pushBoolean(a < b);
         return 1;
     }
 
-    pub fn int64_le(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn int64Le(self: *@This(), vm: *zlua.Lua) i32 {
         _ = self;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiInt64MissingArgs, "int64_le expects two operands", .{});
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiInt64MissingArgs, "int64_le expects two operands", .{});
         const a = readI64Operand(vm, 1);
         const b = readI64Operand(vm, 2);
         vm.pushBoolean(a <= b);
@@ -5051,52 +5254,52 @@ const Ffi = struct {
 
     // ---- unsigned family ----
 
-    pub fn uint64_add(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiUint64MissingArgs, "uint64_add expects two operands", .{});
+    pub fn uint64Add(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiUint64MissingArgs, "uint64_add expects two operands", .{});
         const a = readU64Operand(vm, 1);
         const b = readU64Operand(vm, 2);
         return self.pushU64Result(vm, a +% b);
     }
 
-    pub fn uint64_sub(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiUint64MissingArgs, "uint64_sub expects two operands", .{});
+    pub fn uint64Sub(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiUint64MissingArgs, "uint64_sub expects two operands", .{});
         const a = readU64Operand(vm, 1);
         const b = readU64Operand(vm, 2);
         return self.pushU64Result(vm, a -% b);
     }
 
-    pub fn uint64_mul(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiUint64MissingArgs, "uint64_mul expects two operands", .{});
+    pub fn uint64Mul(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiUint64MissingArgs, "uint64_mul expects two operands", .{});
         const a = readU64Operand(vm, 1);
         const b = readU64Operand(vm, 2);
         return self.pushU64Result(vm, a *% b);
     }
 
-    pub fn uint64_div(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiUint64MissingArgs, "uint64_div expects two operands", .{});
+    pub fn uint64Div(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiUint64MissingArgs, "uint64_div expects two operands", .{});
         const a = readU64Operand(vm, 1);
         const b = readU64Operand(vm, 2);
-        if (b == 0) log.lua.err(vm, error.FfiUint64DivByZero, "uint64_div: division by zero", .{});
+        if (b == 0) report.lua.err(vm, error.FfiUint64DivByZero, "uint64_div: division by zero", .{});
         return self.pushU64Result(vm, a / b);
     }
 
-    pub fn uint64_mod(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiUint64MissingArgs, "uint64_mod expects two operands", .{});
+    pub fn uint64Mod(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiUint64MissingArgs, "uint64_mod expects two operands", .{});
         const a = readU64Operand(vm, 1);
         const b = readU64Operand(vm, 2);
-        if (b == 0) log.lua.err(vm, error.FfiUint64DivByZero, "uint64_mod: division by zero", .{});
+        if (b == 0) report.lua.err(vm, error.FfiUint64DivByZero, "uint64_mod: division by zero", .{});
         return self.pushU64Result(vm, a % b);
     }
 
-    pub fn uint64_unm(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiUint64MissingArgs, "uint64_unm expects one operand", .{});
+    pub fn uint64Unm(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiUint64MissingArgs, "uint64_unm expects one operand", .{});
         const a = readU64Operand(vm, 1);
         // Two's-complement negation on the bit pattern (wrap modulo 2^64).
         return self.pushU64Result(vm, -%a);
     }
 
-    pub fn uint64_pow(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiUint64MissingArgs, "uint64_pow expects two operands", .{});
+    pub fn uint64Pow(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiUint64MissingArgs, "uint64_pow expects two operands", .{});
         const base = readU64Operand(vm, 1);
         const exp = readU64Operand(vm, 2);
         var result: u64 = 1;
@@ -5110,27 +5313,27 @@ const Ffi = struct {
         return self.pushU64Result(vm, result);
     }
 
-    pub fn uint64_eq(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn uint64Eq(self: *@This(), vm: *zlua.Lua) i32 {
         _ = self;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiUint64MissingArgs, "uint64_eq expects two operands", .{});
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiUint64MissingArgs, "uint64_eq expects two operands", .{});
         const a = readU64Operand(vm, 1);
         const b = readU64Operand(vm, 2);
         vm.pushBoolean(a == b);
         return 1;
     }
 
-    pub fn uint64_lt(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn uint64Lt(self: *@This(), vm: *zlua.Lua) i32 {
         _ = self;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiUint64MissingArgs, "uint64_lt expects two operands", .{});
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiUint64MissingArgs, "uint64_lt expects two operands", .{});
         const a = readU64Operand(vm, 1);
         const b = readU64Operand(vm, 2);
         vm.pushBoolean(a < b);
         return 1;
     }
 
-    pub fn uint64_le(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn uint64Le(self: *@This(), vm: *zlua.Lua) i32 {
         _ = self;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiUint64MissingArgs, "uint64_le expects two operands", .{});
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiUint64MissingArgs, "uint64_le expects two operands", .{});
         const a = readU64Operand(vm, 1);
         const b = readU64Operand(vm, 2);
         vm.pushBoolean(a <= b);
@@ -5150,35 +5353,35 @@ const Ffi = struct {
         return @truncate(b % 64);
     }
 
-    pub fn int64_band(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiInt64MissingArgs, "int64_band expects two operands", .{});
+    pub fn int64Band(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiInt64MissingArgs, "int64_band expects two operands", .{});
         const a = readI64Operand(vm, 1);
         const b = readI64Operand(vm, 2);
         return self.pushI64Result(vm, a & b);
     }
 
-    pub fn int64_bor(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiInt64MissingArgs, "int64_bor expects two operands", .{});
+    pub fn int64Bor(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiInt64MissingArgs, "int64_bor expects two operands", .{});
         const a = readI64Operand(vm, 1);
         const b = readI64Operand(vm, 2);
         return self.pushI64Result(vm, a | b);
     }
 
-    pub fn int64_bxor(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiInt64MissingArgs, "int64_bxor expects two operands", .{});
+    pub fn int64Bxor(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiInt64MissingArgs, "int64_bxor expects two operands", .{});
         const a = readI64Operand(vm, 1);
         const b = readI64Operand(vm, 2);
         return self.pushI64Result(vm, a ^ b);
     }
 
-    pub fn int64_bnot(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiInt64MissingArgs, "int64_bnot expects one operand", .{});
+    pub fn int64Bnot(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiInt64MissingArgs, "int64_bnot expects one operand", .{});
         const a = readI64Operand(vm, 1);
         return self.pushI64Result(vm, ~a);
     }
 
-    pub fn int64_shl(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiInt64MissingArgs, "int64_shl expects two operands", .{});
+    pub fn int64Shl(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiInt64MissingArgs, "int64_shl expects two operands", .{});
         const a = readI64Operand(vm, 1);
         const b = readI64Operand(vm, 2);
         const k = shiftCountFromI64(b);
@@ -5187,8 +5390,8 @@ const Ffi = struct {
         return self.pushI64Result(vm, @bitCast(bits << k));
     }
 
-    pub fn int64_shr(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiInt64MissingArgs, "int64_shr expects two operands", .{});
+    pub fn int64Shr(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiInt64MissingArgs, "int64_shr expects two operands", .{});
         const a = readI64Operand(vm, 1);
         const b = readI64Operand(vm, 2);
         const k = shiftCountFromI64(b);
@@ -5199,43 +5402,43 @@ const Ffi = struct {
     // ---- unsigned bitwise / shifts ----
     // All ops are pure bit-pattern.  shr is logical (zero-filling) right.
 
-    pub fn uint64_band(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiUint64MissingArgs, "uint64_band expects two operands", .{});
+    pub fn uint64Band(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiUint64MissingArgs, "uint64_band expects two operands", .{});
         const a = readU64Operand(vm, 1);
         const b = readU64Operand(vm, 2);
         return self.pushU64Result(vm, a & b);
     }
 
-    pub fn uint64_bor(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiUint64MissingArgs, "uint64_bor expects two operands", .{});
+    pub fn uint64Bor(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiUint64MissingArgs, "uint64_bor expects two operands", .{});
         const a = readU64Operand(vm, 1);
         const b = readU64Operand(vm, 2);
         return self.pushU64Result(vm, a | b);
     }
 
-    pub fn uint64_bxor(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiUint64MissingArgs, "uint64_bxor expects two operands", .{});
+    pub fn uint64Bxor(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiUint64MissingArgs, "uint64_bxor expects two operands", .{});
         const a = readU64Operand(vm, 1);
         const b = readU64Operand(vm, 2);
         return self.pushU64Result(vm, a ^ b);
     }
 
-    pub fn uint64_bnot(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiUint64MissingArgs, "uint64_bnot expects one operand", .{});
+    pub fn uint64Bnot(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiUint64MissingArgs, "uint64_bnot expects one operand", .{});
         const a = readU64Operand(vm, 1);
         return self.pushU64Result(vm, ~a);
     }
 
-    pub fn uint64_shl(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiUint64MissingArgs, "uint64_shl expects two operands", .{});
+    pub fn uint64Shl(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiUint64MissingArgs, "uint64_shl expects two operands", .{});
         const a = readU64Operand(vm, 1);
         const b = readU64Operand(vm, 2);
         const k = shiftCountFromU64(b);
         return self.pushU64Result(vm, a << k);
     }
 
-    pub fn uint64_shr(self: *@This(), vm: *zlua.Lua) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiUint64MissingArgs, "uint64_shr expects two operands", .{});
+    pub fn uint64Shr(self: *@This(), vm: *zlua.Lua) i32 {
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiUint64MissingArgs, "uint64_shr expects two operands", .{});
         const a = readU64Operand(vm, 1);
         const b = readU64Operand(vm, 2);
         const k = shiftCountFromU64(b);
@@ -5245,16 +5448,16 @@ const Ffi = struct {
 
     // Integer/bool value conversion (no enum; use enum_from_int/int_from_enum).
     // ffi.int_cast(dst_ctype, value) - Lua number, bool, or scalar int/bool CData (not enum).
-    pub fn int_cast(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn intCast(self: *@This(), vm: *zlua.Lua) i32 {
         const CTYPE = 1;
         const INIT = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiIntcastMissingArgs, "int_cast expects a CType and a value", .{});
-        if (!CType.is(vm, CTYPE)) log.lua.err(vm, error.FfiIntcastCtypeExpectedCType, "int_cast first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiIntcastMissingArgs, "int_cast expects a CType and a value", .{});
+        if (!CType.is(vm, CTYPE)) report.lua.err(vm, error.FfiIntcastCtypeExpectedCType, "int_cast first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
 
-        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.int_cast", .{})).*;
+        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.int_cast", .{})).*;
         switch (ct.inner) {
             .int, .bool => {},
-            else => log.lua.err(vm, error.FfiIntcastNotIntegerType, "int_cast destination must be an integer or bool type", .{ .type = @tagName(ct.inner) }),
+            else => report.lua.err(vm, error.FfiIntcastNotIntegerType, "int_cast destination must be an integer or bool type", .{ .type = @tagName(ct.inner) }),
         }
 
         // value: Lua number, Lua boolean, or scalar int/bool CData (no enum CData).
@@ -5263,50 +5466,51 @@ const Ffi = struct {
             .userdata => if (vm.toUserdata(CData, INIT) catch null) |src_cd| {
                 switch (src_cd.ctype.inner) {
                     .int, .bool => {},
-                    else => log.lua.err(vm, error.FfiIntcastExpectedIntOrBool, "int_cast expects a Lua number, boolean, or int/bool CData (not enum)", .{ .type = @tagName(src_cd.ctype.inner) }),
+                    else => report.lua.err(vm, error.FfiIntcastExpectedIntOrBool, "int_cast expects a Lua number, boolean, or int/bool CData (not enum)", .{ .type = @tagName(src_cd.ctype.inner) }),
                 }
-            } else log.lua.err(vm, error.FfiIntcastExpectedIntOrBool, "int_cast expects a Lua number, boolean, or int/bool CData", .{ .lua_type = vm.typeOf(INIT) }),
-            else => log.lua.err(vm, error.FfiIntcastExpectedIntOrBool, "int_cast expects a Lua number, boolean, or int/bool CData", .{ .lua_type = vm.typeOf(INIT) }),
+            } else report.lua.err(vm, error.FfiIntcastExpectedIntOrBool, "int_cast expects a Lua number, boolean, or int/bool CData", .{ .lua_type = vm.typeOf(INIT) }),
+            else => report.lua.err(vm, error.FfiIntcastExpectedIntOrBool, "int_cast expects a Lua number, boolean, or int/bool CData", .{ .lua_type = vm.typeOf(INIT) }),
         }
         return self.pushScalarConverted(vm, ct);
     }
 
     // Construct enum cdata from integer: ffi.enum_from_int(enum_ctype, int_value).
     // value must be scalar int/bool CData (not Lua number/boolean, not enum CData).
-    pub fn enum_from_int(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn enumFromInt(self: *@This(), vm: *zlua.Lua) i32 {
         const CTYPE = 1;
         const INIT = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiEnumfromintMissingArgs, "enum_from_int expects an enum CType and an integer value", .{});
-        if (!CType.is(vm, CTYPE)) log.lua.err(vm, error.FfiEnumfromintCtypeExpectedCType, "enum_from_int first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiEnumfromintMissingArgs, "enum_from_int expects an enum CType and an integer value", .{});
+        if (!CType.is(vm, CTYPE)) report.lua.err(vm, error.FfiEnumfromintCtypeExpectedCType, "enum_from_int first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
 
-        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.enum_from_int", .{})).*;
-        if (ct.inner != .@"enum") log.lua.err(vm, error.FfiEnumfromintNotEnumType, "enum_from_int destination must be an enum type", .{ .type = @tagName(ct.inner) });
+        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.enum_from_int", .{})).*;
+        if (ct.inner != .@"enum") report.lua.err(vm, error.FfiEnumfromintNotEnumType, "enum_from_int destination must be an enum type", .{ .type = @tagName(ct.inner) });
 
         // value: scalar int/bool CData only.
-        if (!CData.is(vm, INIT)) log.lua.err(vm, error.FfiEnumfromintExpectedIntOrBoolCData, "enum_from_int expects int/bool CData (not a Lua number or boolean)", .{ .lua_type = vm.typeOf(INIT) });
-        const src_cd = vm.toUserdata(CData, INIT) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.enum_from_int", .{});
+        if (!CData.is(vm, INIT)) report.lua.err(vm, error.FfiEnumfromintExpectedIntOrBoolCData, "enum_from_int expects int/bool CData (not a Lua number or boolean)", .{ .lua_type = vm.typeOf(INIT) });
+        const src_cd = vm.toUserdata(CData, INIT) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.enum_from_int", .{});
         switch (src_cd.ctype.inner) {
             .int, .bool => {},
-            else => log.lua.err(vm, error.FfiEnumfromintExpectedIntOrBoolCData, "enum_from_int expects int/bool CData (not enum CData)", .{ .type = @tagName(src_cd.ctype.inner) }),
+            else => report.lua.err(vm, error.FfiEnumfromintExpectedIntOrBoolCData, "enum_from_int expects int/bool CData (not enum CData)", .{ .type = @tagName(src_cd.ctype.inner) }),
         }
         return self.pushScalarConverted(vm, ct);
     }
 
     // Extract integer tag from enum cdata: ffi.int_from_enum(enum_cdata).
-    pub fn int_from_enum(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn intFromEnum(self: *@This(), vm: *zlua.Lua) i32 {
         const ARG = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiIntfromenumMissingArgs, "int_from_enum expects an enum cdata", .{});
-        if (!CData.is(vm, ARG)) log.lua.err(vm, error.FfiIntfromenumExpectedCData, "int_from_enum expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiIntfromenumMissingArgs, "int_from_enum expects an enum cdata", .{});
+        if (!CData.is(vm, ARG)) report.lua.err(vm, error.FfiIntfromenumExpectedCData, "int_from_enum expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
 
-        const src_cd = vm.toUserdata(CData, ARG) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.int_from_enum", .{});
+        const src_cd = vm.toUserdata(CData, ARG) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.int_from_enum", .{});
         const tag_ct: *CType = switch (src_cd.ctype.inner) {
             .@"enum" => |e| e.tag,
-            else => log.lua.err(vm, error.FfiIntfromenumNotEnum, "int_from_enum expects an enum cdata", .{ .type = @tagName(src_cd.ctype.inner) }),
+            else => report.lua.err(vm, error.FfiIntfromenumNotEnum, "int_from_enum expects an enum cdata", .{ .type = @tagName(src_cd.ctype.inner) }),
         };
 
         const alignment = tag_ct.alignOf();
         const size = tag_ct.sizeOf();
-        const mem = allocAligned(self.arena, alignment, size) catch |err| log.fatal(err, "Occured when allocating memory for ffi.int_from_enum", .{});
+        const arena_allocator = self.arena.allocator();
+        const mem = allocAligned(arena_allocator, alignment, size) catch |err| report.fatal(err, "Occured when allocating memory for ffi.int_from_enum", .{});
         const src_bytes: [*]const u8 = @ptrCast(src_cd.value);
         @memcpy(mem[0..size], src_bytes[0..size]);
 
@@ -5317,93 +5521,94 @@ const Ffi = struct {
     }
 
     // Floating-point conversion: ffi.float_cast(dst_ctype, value) - Lua number or scalar float CData.
-    pub fn float_cast(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn floatCast(self: *@This(), vm: *zlua.Lua) i32 {
         const CTYPE = 1;
         const INIT = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiFloatcastMissingArgs, "float_cast expects a CType and a value", .{});
-        if (!CType.is(vm, CTYPE)) log.lua.err(vm, error.FfiFloatcastCtypeExpectedCType, "float_cast first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiFloatcastMissingArgs, "float_cast expects a CType and a value", .{});
+        if (!CType.is(vm, CTYPE)) report.lua.err(vm, error.FfiFloatcastCtypeExpectedCType, "float_cast first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
 
-        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.float_cast", .{})).*;
-        if (ct.inner != .float) log.lua.err(vm, error.FfiFloatcastNotFloatType, "float_cast destination must be a float type", .{ .type = @tagName(ct.inner) });
+        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.float_cast", .{})).*;
+        if (ct.inner != .float) report.lua.err(vm, error.FfiFloatcastNotFloatType, "float_cast destination must be a float type", .{ .type = @tagName(ct.inner) });
 
         // value: Lua number or scalar float CData only (no int/bool/enum CData).
         switch (vm.typeOf(INIT)) {
             .number => {},
             .userdata => if (vm.toUserdata(CData, INIT) catch null) |src_cd| {
-                if (src_cd.ctype.inner != .float) log.lua.err(vm, error.FfiFloatcastExpectedFloat, "float_cast expects a Lua number or float CData", .{ .type = @tagName(src_cd.ctype.inner) });
-            } else log.lua.err(vm, error.FfiFloatcastExpectedFloat, "float_cast expects a Lua number or float CData", .{ .lua_type = vm.typeOf(INIT) }),
-            else => log.lua.err(vm, error.FfiFloatcastExpectedFloat, "float_cast expects a Lua number or float CData", .{ .lua_type = vm.typeOf(INIT) }),
+                if (src_cd.ctype.inner != .float) report.lua.err(vm, error.FfiFloatcastExpectedFloat, "float_cast expects a Lua number or float CData", .{ .type = @tagName(src_cd.ctype.inner) });
+            } else report.lua.err(vm, error.FfiFloatcastExpectedFloat, "float_cast expects a Lua number or float CData", .{ .lua_type = vm.typeOf(INIT) }),
+            else => report.lua.err(vm, error.FfiFloatcastExpectedFloat, "float_cast expects a Lua number or float CData", .{ .lua_type = vm.typeOf(INIT) }),
         }
         return self.pushScalarConverted(vm, ct);
     }
 
     // Float -> integer: ffi.int_from_float(int_ctype, value) - scalar float CData only.
-    pub fn int_from_float(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn intFromFloat(self: *@This(), vm: *zlua.Lua) i32 {
         const CTYPE = 1;
         const INIT = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiIntfromfloatMissingArgs, "int_from_float expects an integer CType and a float value", .{});
-        if (!CType.is(vm, CTYPE)) log.lua.err(vm, error.FfiIntfromfloatCtypeExpectedCType, "int_from_float first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiIntfromfloatMissingArgs, "int_from_float expects an integer CType and a float value", .{});
+        if (!CType.is(vm, CTYPE)) report.lua.err(vm, error.FfiIntfromfloatCtypeExpectedCType, "int_from_float first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
 
-        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.int_from_float", .{})).*;
+        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.int_from_float", .{})).*;
         switch (ct.inner) {
             .int, .bool => {},
-            else => log.lua.err(vm, error.FfiIntfromfloatNotIntegerType, "int_from_float destination must be an integer or bool type", .{ .type = @tagName(ct.inner) }),
+            else => report.lua.err(vm, error.FfiIntfromfloatNotIntegerType, "int_from_float destination must be an integer or bool type", .{ .type = @tagName(ct.inner) }),
         }
 
         // Source must be float CData (Lua numbers are rejected).
-        if (!CData.is(vm, INIT)) log.lua.err(vm, error.FfiIntfromfloatExpectedFloat, "int_from_float expects a float CData (not a Lua number)", .{ .lua_type = vm.typeOf(INIT) });
-        const src_cd = vm.toUserdata(CData, INIT) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.int_from_float", .{});
-        if (src_cd.ctype.inner != .float) log.lua.err(vm, error.FfiIntfromfloatExpectedFloat, "int_from_float expects a float CData", .{ .type = @tagName(src_cd.ctype.inner) });
+        if (!CData.is(vm, INIT)) report.lua.err(vm, error.FfiIntfromfloatExpectedFloat, "int_from_float expects a float CData (not a Lua number)", .{ .lua_type = vm.typeOf(INIT) });
+        const src_cd = vm.toUserdata(CData, INIT) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.int_from_float", .{});
+        if (src_cd.ctype.inner != .float) report.lua.err(vm, error.FfiIntfromfloatExpectedFloat, "int_from_float expects a float CData", .{ .type = @tagName(src_cd.ctype.inner) });
         return self.pushScalarConverted(vm, ct);
     }
 
     // Integer -> float: ffi.float_from_int(float_ctype, value) - scalar int/bool CData only.
-    pub fn float_from_int(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn floatFromInt(self: *@This(), vm: *zlua.Lua) i32 {
         const CTYPE = 1;
         const INIT = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiFloatfromintMissingArgs, "float_from_int expects a float CType and an integer value", .{});
-        if (!CType.is(vm, CTYPE)) log.lua.err(vm, error.FfiFloatfromintCtypeExpectedCType, "float_from_int first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiFloatfromintMissingArgs, "float_from_int expects a float CType and an integer value", .{});
+        if (!CType.is(vm, CTYPE)) report.lua.err(vm, error.FfiFloatfromintCtypeExpectedCType, "float_from_int first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
 
-        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.float_from_int", .{})).*;
-        if (ct.inner != .float) log.lua.err(vm, error.FfiFloatfromintNotFloatType, "float_from_int destination must be a float type", .{ .type = @tagName(ct.inner) });
+        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.float_from_int", .{})).*;
+        if (ct.inner != .float) report.lua.err(vm, error.FfiFloatfromintNotFloatType, "float_from_int destination must be a float type", .{ .type = @tagName(ct.inner) });
 
         // value: scalar int/bool CData only (not Lua number/boolean, not enum CData).
-        if (!CData.is(vm, INIT)) log.lua.err(vm, error.FfiFloatfromintExpectedInteger, "float_from_int expects int/bool CData (not a Lua number or boolean)", .{ .lua_type = vm.typeOf(INIT) });
-        const src_cd = vm.toUserdata(CData, INIT) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.float_from_int", .{});
+        if (!CData.is(vm, INIT)) report.lua.err(vm, error.FfiFloatfromintExpectedInteger, "float_from_int expects int/bool CData (not a Lua number or boolean)", .{ .lua_type = vm.typeOf(INIT) });
+        const src_cd = vm.toUserdata(CData, INIT) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.float_from_int", .{});
         switch (src_cd.ctype.inner) {
             .int, .bool => {},
-            else => log.lua.err(vm, error.FfiFloatfromintExpectedInteger, "float_from_int expects int/bool CData (not enum CData)", .{ .type = @tagName(src_cd.ctype.inner) }),
+            else => report.lua.err(vm, error.FfiFloatfromintExpectedInteger, "float_from_int expects int/bool CData (not enum CData)", .{ .type = @tagName(src_cd.ctype.inner) }),
         }
         return self.pushScalarConverted(vm, ct);
     }
 
     // Integer address -> pointer: ffi.ptr_from_int(ptr_ctype, int_value).
     // value must be integer CData (not Lua number, not enum CData).
-    pub fn ptr_from_int(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn ptrFromInt(self: *@This(), vm: *zlua.Lua) i32 {
         const CTYPE = 1;
         const INIT = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiPtrfromintMissingArgs, "ptr_from_int expects a pointer CType and an integer value", .{});
-        if (!CType.is(vm, CTYPE)) log.lua.err(vm, error.FfiPtrfromintCtypeExpectedCType, "ptr_from_int first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiPtrfromintMissingArgs, "ptr_from_int expects a pointer CType and an integer value", .{});
+        if (!CType.is(vm, CTYPE)) report.lua.err(vm, error.FfiPtrfromintCtypeExpectedCType, "ptr_from_int first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
 
-        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.ptr_from_int", .{})).*;
-        if (ct.inner != .pointer and ct.inner != .null) log.lua.err(vm, error.FfiPtrfromintNotPointerType, "ptr_from_int destination must be a pointer type", .{ .type = @tagName(ct.inner) });
+        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.ptr_from_int", .{})).*;
+        if (ct.inner != .pointer and ct.inner != .null) report.lua.err(vm, error.FfiPtrfromintNotPointerType, "ptr_from_int destination must be a pointer type", .{ .type = @tagName(ct.inner) });
 
         const size = ct.sizeOf();
         const alignment = ct.alignOf();
-        if (size == 0) log.fatal(error.FfiPtrfromintZeroSize, "cannot ptr_from_int to type with zero size", .{});
+        if (size == 0) report.fatal(error.FfiPtrfromintZeroSize, "cannot ptr_from_int to type with zero size", .{});
 
         // value: integer CData only.
-        if (!CData.is(vm, INIT)) log.lua.err(vm, error.FfiPtrfromintExpectedInteger, "ptr_from_int expects an integer CData (not a Lua number)", .{ .lua_type = vm.typeOf(INIT) });
-        const src_cd = vm.toUserdata(CData, INIT) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.ptr_from_int", .{});
+        if (!CData.is(vm, INIT)) report.lua.err(vm, error.FfiPtrfromintExpectedInteger, "ptr_from_int expects an integer CData (not a Lua number)", .{ .lua_type = vm.typeOf(INIT) });
+        const src_cd = vm.toUserdata(CData, INIT) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.ptr_from_int", .{});
         const addr: usize = switch (src_cd.ctype.inner) {
             .int => |si| blk: {
-                const n = readCDataInteger(src_cd, si) catch |err| log.fatal(err, "Occured when reading integer cdata for ffi.ptr_from_int", .{});
+                const n = readCDataInteger(src_cd, si) catch |err| report.fatal(err, "Occured when reading integer cdata for ffi.ptr_from_int", .{});
                 break :blk @as(usize, @intCast(n));
             },
-            else => log.lua.err(vm, error.FfiPtrfromintExpectedInteger, "ptr_from_int expects an integer CData (not enum CData)", .{ .type = @tagName(src_cd.ctype.inner) }),
+            else => report.lua.err(vm, error.FfiPtrfromintExpectedInteger, "ptr_from_int expects an integer CData (not enum CData)", .{ .type = @tagName(src_cd.ctype.inner) }),
         };
 
-        const mem = allocAligned(self.arena, alignment, size) catch |err| log.fatal(err, "Occured when allocating memory for ffi.ptr_from_int", .{});
+        const arena_allocator = self.arena.allocator();
+        const mem = allocAligned(arena_allocator, alignment, size) catch |err| report.fatal(err, "Occured when allocating memory for ffi.ptr_from_int", .{});
         @as(*?*anyopaque, @ptrCast(@alignCast(mem.ptr))).* = @ptrFromInt(addr);
 
         var cd: CData = undefined;
@@ -5414,34 +5619,35 @@ const Ffi = struct {
 
     // Pointer -> integer address: ffi.int_from_ptr(int_ctype, ptr_value).
     // ptr_value: nil, lightuserdata, or pointer/null/func cdata.
-    pub fn int_from_ptr(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn intFromPtr(self: *@This(), vm: *zlua.Lua) i32 {
         const CTYPE = 1;
         const INIT = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiIntfromptrMissingArgs, "int_from_ptr expects an integer CType and a pointer value", .{});
-        if (!CType.is(vm, CTYPE)) log.lua.err(vm, error.FfiIntfromptrCtypeExpectedCType, "int_from_ptr first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiIntfromptrMissingArgs, "int_from_ptr expects an integer CType and a pointer value", .{});
+        if (!CType.is(vm, CTYPE)) report.lua.err(vm, error.FfiIntfromptrCtypeExpectedCType, "int_from_ptr first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
 
-        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.int_from_ptr", .{})).*;
-        if (ct.inner != .int) log.lua.err(vm, error.FfiIntfromptrNotIntegerType, "int_from_ptr destination must be an integer type", .{ .type = @tagName(ct.inner) });
+        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.int_from_ptr", .{})).*;
+        if (ct.inner != .int) report.lua.err(vm, error.FfiIntfromptrNotIntegerType, "int_from_ptr destination must be an integer type", .{ .type = @tagName(ct.inner) });
 
         const size = ct.sizeOf();
         const alignment = ct.alignOf();
-        if (size == 0) log.fatal(error.FfiIntfromptrZeroSize, "cannot int_from_ptr to type with zero size", .{});
+        if (size == 0) report.fatal(error.FfiIntfromptrZeroSize, "cannot int_from_ptr to type with zero size", .{});
 
         const addr: usize = switch (vm.typeOf(INIT)) {
             .nil => 0,
             .light_userdata => @intFromPtr(vm.toPointer(INIT)),
             .userdata => if (vm.toUserdata(CData, INIT) catch null) |src_cd| blk: {
                 const p: ?*anyopaque = switch (src_cd.ctype.inner) {
-                    .pointer, .null => @as(*const ?*anyopaque, @ptrCast(@alignCast(src_cd.value))).*,
+                    .pointer, .null => @as(*align(1) const ?*anyopaque, @ptrCast(src_cd.value)).*,
                     .func => @ptrCast(@constCast(src_cd.value)),
-                    else => log.lua.err(vm, error.FfiIntfromptrExpectedPointer, "int_from_ptr expects a pointer, null, or function cdata (or nil/lightuserdata)", .{ .type = @tagName(src_cd.ctype.inner) }),
+                    else => report.lua.err(vm, error.FfiIntfromptrExpectedPointer, "int_from_ptr expects a pointer, null, or function cdata (or nil/lightuserdata)", .{ .type = @tagName(src_cd.ctype.inner) }),
                 };
                 break :blk if (p) |ptr| @intFromPtr(ptr) else 0;
-            } else log.lua.err(vm, error.FfiIntfromptrExpectedPointer, "int_from_ptr expects a pointer, null, or function cdata (or nil/lightuserdata)", .{ .lua_type = vm.typeOf(INIT) }),
-            else => log.lua.err(vm, error.FfiIntfromptrExpectedPointer, "int_from_ptr expects a pointer, null, or function cdata (or nil/lightuserdata)", .{ .lua_type = vm.typeOf(INIT) }),
+            } else report.lua.err(vm, error.FfiIntfromptrExpectedPointer, "int_from_ptr expects a pointer, null, or function cdata (or nil/lightuserdata)", .{ .lua_type = vm.typeOf(INIT) }),
+            else => report.lua.err(vm, error.FfiIntfromptrExpectedPointer, "int_from_ptr expects a pointer, null, or function cdata (or nil/lightuserdata)", .{ .lua_type = vm.typeOf(INIT) }),
         };
 
-        const mem = allocAligned(self.arena, alignment, size) catch |err| log.fatal(err, "Occured when allocating memory for ffi.int_from_ptr", .{});
+        const arena_allocator = self.arena.allocator();
+        const mem = allocAligned(arena_allocator, alignment, size) catch |err| report.fatal(err, "Occured when allocating memory for ffi.int_from_ptr", .{});
         @memset(mem, 0);
         const n: i64 = @intCast(addr);
         if (size >= 8) {
@@ -5459,22 +5665,23 @@ const Ffi = struct {
     }
 
     // Same-size bit-level reinterpretation: ffi.bit_cast(dst_ctype, src_cdata).
-    pub fn bit_cast(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn bitCast(self: *@This(), vm: *zlua.Lua) i32 {
         const CTYPE = 1;
         const INIT = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiBitcastMissingArgs, "bit_cast expects a CType and a cdata", .{});
-        if (!CType.is(vm, CTYPE)) log.lua.err(vm, error.FfiBitcastCtypeExpectedCType, "bit_cast first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
-        if (!CData.is(vm, INIT)) log.lua.err(vm, error.FfiBitcastExpectedCData, "bit_cast second argument should be a CData userdata", .{ .lua_type = vm.typeOf(INIT) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiBitcastMissingArgs, "bit_cast expects a CType and a cdata", .{});
+        if (!CType.is(vm, CTYPE)) report.lua.err(vm, error.FfiBitcastCtypeExpectedCType, "bit_cast first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
+        if (!CData.is(vm, INIT)) report.lua.err(vm, error.FfiBitcastExpectedCData, "bit_cast second argument should be a CData userdata", .{ .lua_type = vm.typeOf(INIT) });
 
-        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.bit_cast", .{})).*;
-        const src_cd = vm.toUserdata(CData, INIT) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.bit_cast", .{});
+        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.bit_cast", .{})).*;
+        const src_cd = vm.toUserdata(CData, INIT) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.bit_cast", .{});
 
         const size = ct.sizeOf();
         const src_size = src_cd.ctype.sizeOf();
-        if (size == 0) log.lua.err(vm, error.FfiBitcastZeroSize, "cannot bit_cast to type with zero size", .{});
-        if (size != src_size) log.lua.err(vm, error.FfiBitcastSizeMismatch, "bit_cast requires equal sizes", .{ .dst_size = size, .src_size = src_size });
+        if (size == 0) report.lua.err(vm, error.FfiBitcastZeroSize, "cannot bit_cast to type with zero size", .{});
+        if (size != src_size) report.lua.err(vm, error.FfiBitcastSizeMismatch, "bit_cast requires equal sizes", .{ .dst_size = size, .src_size = src_size });
 
-        const mem = allocAligned(self.arena, ct.alignOf(), size) catch |err| log.fatal(err, "Occured when allocating memory for ffi.bit_cast", .{});
+        const arena_allocator = self.arena.allocator();
+        const mem = allocAligned(arena_allocator, ct.alignOf(), size) catch |err| report.fatal(err, "Occured when allocating memory for ffi.bit_cast", .{});
         const src_bytes: [*]const u8 = @ptrCast(src_cd.value);
         @memcpy(mem[0..size], src_bytes[0..size]);
 
@@ -5492,36 +5699,41 @@ const Ffi = struct {
     //   - ffi.address_of(cd)     for "pointer to this object"
     //   - ffi.ptr_from_int(ct, n) for integer address -> pointer
     //   - ffi.NULL              for a null void* (then ptr_cast if needed)
-    pub fn ptr_cast(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn ptrCast(self: *@This(), vm: *zlua.Lua) i32 {
         const CTYPE = 1;
         const INIT = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiPtrcastMissingArgs, "ptr_cast expects a pointer CType and a value", .{});
-        if (!CType.is(vm, CTYPE)) log.lua.err(vm, error.FfiPtrcastCtypeExpectedCType, "ptr_cast first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiPtrcastMissingArgs, "ptr_cast expects a pointer CType and a value", .{});
+        if (!CType.is(vm, CTYPE)) report.lua.err(vm, error.FfiPtrcastCtypeExpectedCType, "ptr_cast first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
 
-        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.ptr_cast", .{})).*;
-        if (ct.inner != .pointer and ct.inner != .null) log.lua.err(vm, error.FfiPtrcastNotPointerType, "ptr_cast destination must be a pointer type", .{ .type = @tagName(ct.inner) });
+        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.ptr_cast", .{})).*;
+        if (ct.inner != .pointer and ct.inner != .null) report.lua.err(vm, error.FfiPtrcastNotPointerType, "ptr_cast destination must be a pointer type", .{ .type = @tagName(ct.inner) });
 
         const alignment = ct.alignOf();
         const size = ct.sizeOf();
-        if (size == 0) log.fatal(error.FfiPtrcastZeroSize, "cannot ptr_cast to type with zero size", .{});
+        if (size == 0) report.fatal(error.FfiPtrcastZeroSize, "cannot ptr_cast to type with zero size", .{});
 
-        const mem = allocAligned(self.arena, alignment, size) catch |err| log.fatal(err, "Occured when allocating memory for ffi.ptr_cast", .{});
+        const arena_allocator = self.arena.allocator();
+        const mem = allocAligned(arena_allocator, alignment, size) catch |err| report.fatal(err, "Occured when allocating memory for ffi.ptr_cast", .{});
         @memset(mem, 0);
 
         switch (vm.typeOf(INIT)) {
             // nil is rejected: use the explicit ffi.NULL cdata instead.
-            .light_userdata => @as(*?*anyopaque, @ptrCast(@alignCast(mem.ptr))).* = @ptrCast(@constCast(vm.toPointer(INIT))),
+            .light_userdata => @as(*align(1) ?*anyopaque, @ptrCast(mem.ptr)).* = @ptrCast(@constCast(vm.toPointer(INIT))),
             .userdata => if (vm.toUserdata(CData, INIT) catch null) |src_cd| {
+                // Use align(1): source may be a view into a struct/array slot
+                // that is not naturally pointer-aligned (e.g. flexible array of
+                // pointers after an `int` field, or a 1-aligned char buffer
+                // reinterpreted as a struct).  Matches CData.set pointer path.
                 const p = switch (src_cd.ctype.inner) {
-                    .pointer, .null, .func => @as(*const ?*anyopaque, @ptrCast(@alignCast(src_cd.value))).*,
+                    .pointer, .null, .func => @as(*align(1) const ?*anyopaque, @ptrCast(src_cd.value)).*,
                     // Aggregates and scalars must go through ffi.address_of /
                     // ffi.ptr_from_int; ptr_cast is pointer-to-pointer only.
-                    else => log.lua.err(vm, error.FfiPtrcastUnsupportedSource, "ptr_cast source must be a pointer, null, or function cdata; use ffi.address_of for aggregates/scalars and ffi.ptr_from_int for integer addresses", .{ .type = @tagName(src_cd.ctype.inner) }),
+                    else => report.lua.err(vm, error.FfiPtrcastUnsupportedSource, "ptr_cast source must be a pointer, null, or function cdata; use ffi.address_of for aggregates/scalars and ffi.ptr_from_int for integer addresses", .{ .type = @tagName(src_cd.ctype.inner) }),
                 };
-                @as(*?*anyopaque, @ptrCast(@alignCast(mem.ptr))).* = p;
-            } else log.lua.err(vm, error.FfiPtrcastUnsupportedSource, "ptr_cast source must be a pointer/null/func cdata or lightuserdata", .{ .lua_type = vm.typeOf(INIT) }),
+                @as(*align(1) ?*anyopaque, @ptrCast(mem.ptr)).* = p;
+            } else report.lua.err(vm, error.FfiPtrcastUnsupportedSource, "ptr_cast source must be a pointer/null/func cdata or lightuserdata", .{ .lua_type = vm.typeOf(INIT) }),
             // Integer addresses go through ffi.ptr_from_int, not ptr_cast.
-            else => log.lua.err(vm, error.FfiPtrcastUnsupportedSource, "ptr_cast source must be a pointer/null/func cdata or lightuserdata; use ffi.NULL for null, ffi.ptr_from_int for integer addresses, ffi.address_of for aggregates", .{ .lua_type = vm.typeOf(INIT) }),
+            else => report.lua.err(vm, error.FfiPtrcastUnsupportedSource, "ptr_cast source must be a pointer/null/func cdata or lightuserdata; use ffi.NULL for null, ffi.ptr_from_int for integer addresses, ffi.address_of for aggregates", .{ .lua_type = vm.typeOf(INIT) }),
         }
 
         var cd: CData = undefined;
@@ -5541,23 +5753,24 @@ const Ffi = struct {
     pub fn callback(self: *@This(), vm: *zlua.Lua) i32 {
         const CTYPE = 1;
         const INIT = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiCallbackMissingArgs, "callback expects a function CType and a Lua function", .{});
-        if (!CType.is(vm, CTYPE)) log.lua.err(vm, error.FfiCallbackCtypeExpectedCType, "callback first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
-        if (vm.typeOf(INIT) != .function) log.lua.err(vm, error.FfiCallbackExpectedFunction, "callback second argument should be a Lua function", .{ .lua_type = vm.typeOf(INIT) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiCallbackMissingArgs, "callback expects a function CType and a Lua function", .{});
+        if (!CType.is(vm, CTYPE)) report.lua.err(vm, error.FfiCallbackCtypeExpectedCType, "callback first argument should be a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
+        if (vm.typeOf(INIT) != .function) report.lua.err(vm, error.FfiCallbackExpectedFunction, "callback second argument should be a Lua function", .{ .lua_type = vm.typeOf(INIT) });
 
-        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.callback", .{})).*;
+        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.callback", .{})).*;
 
         const func_ct = switch (ct.inner) {
             .func => ct,
             .pointer => |p| if (p.item.inner == .func) p.item else null,
             else => null,
-        } orelse log.lua.err(vm, error.FfiCallbackNotFunctionType, "callback requires a function or function-pointer type", .{});
+        } orelse report.lua.err(vm, error.FfiCallbackNotFunctionType, "callback requires a function or function-pointer type", .{});
 
-        const cb = self.createCallback(vm, func_ct, INIT) catch |err| log.fatal(err, "failed to create FFI callback", .{});
+        const cb = self.createCallback(vm, func_ct, INIT) catch |err| report.fatal(err, "failed to create FFI callback", .{});
 
         var cd: CData = undefined;
+        const arena_allocator = self.arena.allocator();
         if (ct.inner == .pointer) {
-            const ptr_storage = self.arena.create(?*anyopaque) catch |err| log.fatal(err, "Occured when allocating memory for ffi.callback", .{});
+            const ptr_storage = arena_allocator.create(?*anyopaque) catch |err| report.fatal(err, "Occured when allocating memory for ffi.callback", .{});
             ptr_storage.* = cb.code;
             cd.init(ct, @ptrCast(ptr_storage));
         } else cd.init(ct, cb.code);
@@ -5566,36 +5779,36 @@ const Ffi = struct {
     }
 
     // Size of a static CType (0 for incomplete arrays / VLS prefix only).
-    pub fn static_size_of(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn staticSizeOf(self: @This(), vm: *zlua.Lua) i32 {
         _ = self;
         const ARG = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiStaticSizeofMissingArg, "static_size_of expects a CType argument", .{});
-        if (!CType.is(vm, ARG)) log.lua.err(vm, error.FfiStaticSizeofBadArg, "static_size_of expects a CType userdata", .{ .lua_type = vm.typeOf(ARG) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiStaticSizeofMissingArg, "static_size_of expects a CType argument", .{});
+        if (!CType.is(vm, ARG)) report.lua.err(vm, error.FfiStaticSizeofBadArg, "static_size_of expects a CType userdata", .{ .lua_type = vm.typeOf(ARG) });
 
-        const ct = (vm.toUserdata(*CType, ARG) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.static_size_of", .{})).*;
+        const ct = (vm.toUserdata(*CType, ARG) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.static_size_of", .{})).*;
         vm.pushInteger(@intCast(ct.sizeOf()));
         return 1;
     }
 
     // Runtime size of a concrete CData object (VLA/VLS length is taken into account).
-    pub fn runtime_size_of(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn runtimeSizeOf(self: @This(), vm: *zlua.Lua) i32 {
         _ = self;
         const ARG = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiRuntimeSizeofMissingArg, "runtime_size_of expects a CData argument", .{});
-        if (!CData.is(vm, ARG)) log.lua.err(vm, error.FfiRuntimeSizeofBadArg, "runtime_size_of expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiRuntimeSizeofMissingArg, "runtime_size_of expects a CData argument", .{});
+        if (!CData.is(vm, ARG)) report.lua.err(vm, error.FfiRuntimeSizeofBadArg, "runtime_size_of expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
 
-        const cd = vm.toUserdata(CData, ARG) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.runtime_size_of", .{});
+        const cd = vm.toUserdata(CData, ARG) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.runtime_size_of", .{});
         vm.pushInteger(@intCast(cd.byteSize()));
         return 1;
     }
 
-    pub fn align_of(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn alignOf(self: @This(), vm: *zlua.Lua) i32 {
         _ = self;
         const ARG = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiAlignofMissingArg, "align_of expects a CType argument", .{});
-        if (!CType.is(vm, ARG)) log.lua.err(vm, error.FfiAlignofBadArg, "align_of expects a CType userdata", .{ .lua_type = vm.typeOf(ARG) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiAlignofMissingArg, "align_of expects a CType argument", .{});
+        if (!CType.is(vm, ARG)) report.lua.err(vm, error.FfiAlignofBadArg, "align_of expects a CType userdata", .{ .lua_type = vm.typeOf(ARG) });
 
-        const ct = (vm.toUserdata(*CType, ARG) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.align_of", .{})).*;
+        const ct = (vm.toUserdata(*CType, ARG) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.align_of", .{})).*;
 
         const alignment = ct.alignOf().toByteUnits();
 
@@ -5603,36 +5816,36 @@ const Ffi = struct {
         return 1;
     }
 
-    pub fn offset_of(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn offsetOf(self: @This(), vm: *zlua.Lua) i32 {
         _ = self;
         const CT = 1;
         const FIELD = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiOffsetofMissingArgs, "offset_of expects a CType and a field name", .{});
-        if (vm.typeOf(FIELD) != .string) log.lua.err(vm, error.FfiOffsetofFieldExpectedString, "offset_of field name must be a string", .{ .lua_type = vm.typeOf(FIELD) });
-        if (!CType.is(vm, CT)) log.lua.err(vm, error.FfiOffsetofBadArg, "offset_of expects a CType userdata", .{ .lua_type = vm.typeOf(CT) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiOffsetofMissingArgs, "offset_of expects a CType and a field name", .{});
+        if (vm.typeOf(FIELD) != .string) report.lua.err(vm, error.FfiOffsetofFieldExpectedString, "offset_of field name must be a string", .{ .lua_type = vm.typeOf(FIELD) });
+        if (!CType.is(vm, CT)) report.lua.err(vm, error.FfiOffsetofBadArg, "offset_of expects a CType userdata", .{ .lua_type = vm.typeOf(CT) });
 
-        const ct = (vm.toUserdata(*CType, CT) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.offset_of", .{})).*;
-        const name = vm.toString(FIELD) catch |err| log.fatal(err, "Occured when reading field name for ffi.offset_of", .{});
+        const ct = (vm.toUserdata(*CType, CT) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.offset_of", .{})).*;
+        const name = vm.toString(FIELD) catch |err| report.fatal(err, "Occured when reading field name for ffi.offset_of", .{});
 
         const record: CType.Record = switch (ct.inner) {
             .@"struct", .@"union" => |r| r,
-            else => log.lua.err(vm, error.FfiOffsetofNotRecord, "offset_of only allowed for struct or union types", .{ .type = @tagName(ct.inner) }),
+            else => report.lua.err(vm, error.FfiOffsetofNotRecord, "offset_of only allowed for struct or union types", .{ .type = @tagName(ct.inner) }),
         };
 
         if (findFieldInRecord(record, name, 0)) |found| {
             vm.pushInteger(@intCast(found.offset));
             return 1;
         }
-        log.lua.err(vm, error.FfiOffsetofFieldNotFound, "unknown field for offset_of", .{ .name = name });
+        report.lua.err(vm, error.FfiOffsetofFieldNotFound, "unknown field for offset_of", .{ .name = name });
     }
 
-    pub fn type_of(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn typeOf(self: @This(), vm: *zlua.Lua) i32 {
         _ = self;
         const ARG = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiTypeofMissingArg, "type_of expects a CData argument", .{});
-        if (!CData.is(vm, ARG)) log.lua.err(vm, error.FfiTypeofBadArg, "type_of expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiTypeofMissingArg, "type_of expects a CData argument", .{});
+        if (!CData.is(vm, ARG)) report.lua.err(vm, error.FfiTypeofBadArg, "type_of expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
 
-        const cd = vm.toUserdata(CData, ARG) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.type_of", .{});
+        const cd = vm.toUserdata(CData, ARG) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.type_of", .{});
         cd.ctype.push(vm);
         return 1;
     }
@@ -5881,26 +6094,26 @@ const Ffi = struct {
 
     // Static description of a CType (kind, size, fields, ...). Incomplete arrays
     // report length 0 / is_incomplete; no runtime length is filled in.
-    pub fn static_type_info(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn staticTypeInfo(self: @This(), vm: *zlua.Lua) i32 {
         _ = self;
         const ARG = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiStaticTypeinfoMissingArg, "static_type_info expects a CType argument", .{});
-        if (!CType.is(vm, ARG)) log.lua.err(vm, error.FfiStaticTypeinfoBadArg, "static_type_info expects a CType userdata", .{ .lua_type = vm.typeOf(ARG) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiStaticTypeinfoMissingArg, "static_type_info expects a CType argument", .{});
+        if (!CType.is(vm, ARG)) report.lua.err(vm, error.FfiStaticTypeinfoBadArg, "static_type_info expects a CType userdata", .{ .lua_type = vm.typeOf(ARG) });
 
-        const ct = (vm.toUserdata(*CType, ARG) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.static_type_info", .{})).*;
+        const ct = (vm.toUserdata(*CType, ARG) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.static_type_info", .{})).*;
         pushTypeinfoTable(vm, ct, null);
         return 1;
     }
 
     // Description of a concrete CData object. Same table as static_type_info, but
     // runtime length / flex_length are filled for VLA/VLS instances.
-    pub fn runtime_type_info(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn runtimeTypeInfo(self: @This(), vm: *zlua.Lua) i32 {
         _ = self;
         const ARG = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiRuntimeTypeinfoMissingArg, "runtime_type_info expects a CData argument", .{});
-        if (!CData.is(vm, ARG)) log.lua.err(vm, error.FfiRuntimeTypeinfoBadArg, "runtime_type_info expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiRuntimeTypeinfoMissingArg, "runtime_type_info expects a CData argument", .{});
+        if (!CData.is(vm, ARG)) report.lua.err(vm, error.FfiRuntimeTypeinfoBadArg, "runtime_type_info expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
 
-        const cd = vm.toUserdata(CData, ARG) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.runtime_type_info", .{});
+        const cd = vm.toUserdata(CData, ARG) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.runtime_type_info", .{});
         pushTypeinfoTable(vm, cd.ctype, cd.vla_len);
         return 1;
     }
@@ -5912,15 +6125,15 @@ const Ffi = struct {
         _ = self;
         const ARG1 = 1;
         const MT = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiMetatypeMissingArgs, "metatype expects a CType and a metatable table", .{});
-        if (!CType.is(vm, ARG1)) log.lua.err(vm, error.FfiMetatypeCtExpectedCType, "metatype first argument must be a CType", .{ .lua_type = vm.typeOf(ARG1) });
-        if (vm.typeOf(MT) != .table) log.lua.err(vm, error.FfiMetatypeMtExpectedTable, "metatype second argument must be a table", .{ .lua_type = vm.typeOf(MT) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiMetatypeMissingArgs, "metatype expects a CType and a metatable table", .{});
+        if (!CType.is(vm, ARG1)) report.lua.err(vm, error.FfiMetatypeCtExpectedCType, "metatype first argument must be a CType", .{ .lua_type = vm.typeOf(ARG1) });
+        if (vm.typeOf(MT) != .table) report.lua.err(vm, error.FfiMetatypeMtExpectedTable, "metatype second argument must be a table", .{ .lua_type = vm.typeOf(MT) });
 
-        const ct = (vm.toUserdata(*CType, ARG1) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.metatype", .{})).*;
+        const ct = (vm.toUserdata(*CType, ARG1) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.metatype", .{})).*;
 
         switch (ct.inner) {
             .@"struct", .@"union", .vector, .array, .int, .float, .bool, .@"enum" => {},
-            else => log.lua.err(vm, error.FfiMetatypeInvalidType, "metatype only allowed for struct, union, vector, array, integer, float, bool or enum types", .{ .type = @tagName(ct.inner) }),
+            else => report.lua.err(vm, error.FfiMetatypeInvalidType, "metatype only allowed for struct, union, vector, array, integer, float, bool or enum types", .{ .type = @tagName(ct.inner) }),
         }
 
         // Drop any previous association (replace).
@@ -5931,7 +6144,7 @@ const Ffi = struct {
 
         vm.pushValue(MT);
         const r = vm.ref(zlua.registry_index);
-        if (r == zlua.ref_nil or r == zlua.no_ref) log.fatal(error.FfiMetatypeRefFailed, "failed to ref metatable for ffi.metatype", .{});
+        if (r == zlua.ref_nil or r == zlua.no_ref) report.fatal(error.FfiMetatypeRefFailed, "failed to ref metatable for ffi.metatype", .{});
         ct.metatable_ref = r;
 
         ct.push(vm);
@@ -5944,25 +6157,25 @@ const Ffi = struct {
     pub fn metakind(self: *@This(), vm: *zlua.Lua) i32 {
         const ARG1 = 1;
         const MT = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiMetakindMissingArgs, "metakind expects a predicate function and a metatable table", .{});
-        if (vm.typeOf(ARG1) != .function) log.lua.err(vm, error.FfiMetakindExpectedFunction, "metakind first argument must be a predicate function", .{ .lua_type = vm.typeOf(ARG1) });
-        if (vm.typeOf(MT) != .table) log.lua.err(vm, error.FfiMetakindMtExpectedTable, "metakind second argument must be a table", .{ .lua_type = vm.typeOf(MT) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiMetakindMissingArgs, "metakind expects a predicate function and a metatable table", .{});
+        if (vm.typeOf(ARG1) != .function) report.lua.err(vm, error.FfiMetakindExpectedFunction, "metakind first argument must be a predicate function", .{ .lua_type = vm.typeOf(ARG1) });
+        if (vm.typeOf(MT) != .table) report.lua.err(vm, error.FfiMetakindMtExpectedTable, "metakind second argument must be a table", .{ .lua_type = vm.typeOf(MT) });
 
         vm.pushValue(ARG1);
         const pred_ref = vm.ref(zlua.registry_index);
-        if (pred_ref == zlua.ref_nil or pred_ref == zlua.no_ref) log.fatal(error.FfiMetakindRefFailed, "failed to ref predicate for ffi.metakind", .{});
+        if (pred_ref == zlua.ref_nil or pred_ref == zlua.no_ref) report.fatal(error.FfiMetakindRefFailed, "failed to ref predicate for ffi.metakind", .{});
 
         vm.pushValue(MT);
         const mt_ref = vm.ref(zlua.registry_index);
         if (mt_ref == zlua.ref_nil or mt_ref == zlua.no_ref) {
             vm.unref(zlua.registry_index, pred_ref);
-            log.fatal(error.FfiMetakindRefFailed, "failed to ref metatable for ffi.metakind", .{});
+            report.fatal(error.FfiMetakindRefFailed, "failed to ref metatable for ffi.metakind", .{});
         }
 
         self.predicate_metatypes.append(self.gpa, .{
             .predicate_ref = pred_ref,
             .mt_ref = mt_ref,
-        }) catch |err| log.fatal(err, "failed to append predicate metatype", .{});
+        }) catch |err| report.fatal(err, "failed to append predicate metatype", .{});
 
         // Return the predicate function (mirrors returning the CType in metatype).
         vm.pushValue(ARG1);
@@ -5970,13 +6183,13 @@ const Ffi = struct {
     }
 
     // Clear the exact CType metatable association.
-    pub fn clear_metatype(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn clearMetatype(self: *@This(), vm: *zlua.Lua) i32 {
         _ = self;
         const ARG1 = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiClearMetatypeMissingArg, "clear_metatype expects a CType argument", .{});
-        if (!CType.is(vm, ARG1)) log.lua.err(vm, error.FfiClearMetatypeExpectedCType, "clear_metatype expects a CType userdata", .{ .lua_type = vm.typeOf(ARG1) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiClearMetatypeMissingArg, "clear_metatype expects a CType argument", .{});
+        if (!CType.is(vm, ARG1)) report.lua.err(vm, error.FfiClearMetatypeExpectedCType, "clear_metatype expects a CType userdata", .{ .lua_type = vm.typeOf(ARG1) });
 
-        const ct = (vm.toUserdata(*CType, ARG1) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.clear_metatype", .{})).*;
+        const ct = (vm.toUserdata(*CType, ARG1) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.clear_metatype", .{})).*;
 
         if (ct.metatable_ref != 0 and ct.metatable_ref != zlua.no_ref) {
             vm.unref(zlua.registry_index, ct.metatable_ref);
@@ -6003,12 +6216,12 @@ const Ffi = struct {
         _ = self;
         const CDATA = 1;
         const FINALIZER = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiGcMissingArgs, "ffi.gc expects a CData and a function / function-pointer CData finalizer", .{});
-        if (!CData.is(vm, CDATA)) log.lua.err(vm, error.FfiGcExpectedCData, "ffi.gc first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
-        if (!CData.is(vm, FINALIZER)) log.lua.err(vm, error.FfiGcBadFinalizer, "ffi.gc finalizer must be a function or function-pointer CData (use ffi.callback for Lua functions; use ffi.clear_gc to clear)", .{ .lua_type = vm.typeOf(FINALIZER) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiGcMissingArgs, "ffi.gc expects a CData and a function / function-pointer CData finalizer", .{});
+        if (!CData.is(vm, CDATA)) report.lua.err(vm, error.FfiGcExpectedCData, "ffi.gc first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
+        if (!CData.is(vm, FINALIZER)) report.lua.err(vm, error.FfiGcBadFinalizer, "ffi.gc finalizer must be a function or function-pointer CData (use ffi.callback for Lua functions; use ffi.clear_gc to clear)", .{ .lua_type = vm.typeOf(FINALIZER) });
 
-        const cd = vm.toUserdata(CData, CDATA) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.gc", .{});
-        const fin = vm.toUserdata(CData, FINALIZER) catch |err| log.fatal(err, "Occured when getting finalizer CData for ffi.gc", .{});
+        const cd = vm.toUserdata(CData, CDATA) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.gc", .{});
+        const fin = vm.toUserdata(CData, FINALIZER) catch |err| report.fatal(err, "Occured when getting finalizer CData for ffi.gc", .{});
 
         // Accept function types and pointers-to-function.
         const is_fn = switch (fin.ctype.inner) {
@@ -6016,7 +6229,7 @@ const Ffi = struct {
             .pointer => |p| p.item.inner == .func,
             else => false,
         };
-        if (!is_fn) log.lua.err(vm, error.FfiGcBadFinalizerType, "ffi.gc cdata finalizer must be a function or function-pointer", .{ .type = @tagName(fin.ctype.inner) });
+        if (!is_fn) report.lua.err(vm, error.FfiGcBadFinalizerType, "ffi.gc cdata finalizer must be a function or function-pointer", .{ .type = @tagName(fin.ctype.inner) });
 
         // Drop any previous finalizer.
         if (cd.gc_ref != 0 and cd.gc_ref != zlua.no_ref) {
@@ -6026,7 +6239,7 @@ const Ffi = struct {
 
         vm.pushValue(FINALIZER);
         const r = vm.ref(zlua.registry_index);
-        if (r == zlua.ref_nil or r == zlua.no_ref) log.fatal(error.FfiGcRefFailed, "failed to ref cdata finalizer for ffi.gc", .{});
+        if (r == zlua.ref_nil or r == zlua.no_ref) report.fatal(error.FfiGcRefFailed, "failed to ref cdata finalizer for ffi.gc", .{});
         cd.gc_ref = r;
 
         // Return the original cdata unchanged (LuaJIT chaining style).
@@ -6036,13 +6249,13 @@ const Ffi = struct {
 
     // Clear any per-object finalizer associated with a cdata object.
     // Returns the original cdata unchanged.
-    pub fn clear_gc(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn clearGc(self: @This(), vm: *zlua.Lua) i32 {
         _ = self;
         const CDATA = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiClearGcMissingArg, "ffi.clear_gc expects a CData argument", .{});
-        if (!CData.is(vm, CDATA)) log.lua.err(vm, error.FfiClearGcExpectedCData, "ffi.clear_gc expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiClearGcMissingArg, "ffi.clear_gc expects a CData argument", .{});
+        if (!CData.is(vm, CDATA)) report.lua.err(vm, error.FfiClearGcExpectedCData, "ffi.clear_gc expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
 
-        const cd = vm.toUserdata(CData, CDATA) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.clear_gc", .{});
+        const cd = vm.toUserdata(CData, CDATA) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.clear_gc", .{});
 
         if (cd.gc_ref != 0 and cd.gc_ref != zlua.no_ref) {
             vm.unref(zlua.registry_index, cd.gc_ref);
@@ -6061,7 +6274,6 @@ const Ffi = struct {
     //
     // The finalizer receives the cdata as its single argument.
     pub fn cdataGc(self: *@This(), vm: *zlua.Lua) i32 {
-        _ = self;
         const ARG = 1;
         if (!CData.is(vm, ARG)) return 0;
 
@@ -6086,7 +6298,7 @@ const Ffi = struct {
                 // Stack: [cd_being_collected, fin]. Rebuild as [fin, cd] for call().
                 vm.pushValue(ARG); // [cd, fin, cd]
                 vm.remove(1); // [fin, cd]
-                const nret = singleton.call(vm);
+                const nret = self.call(vm);
                 if (nret > 0) vm.pop(nret);
             } else vm.pop(1);
 
@@ -6096,7 +6308,7 @@ const Ffi = struct {
 
         // --- 2. Metatype __gc (exact CType or predicate) ---
         // No per-object finalizer: honour type-level __gc if present.
-        if (getMetatypeField(vm, cd, "__gc")) {
+        if (self.getMetatypeField(vm, cd, "__gc")) {
             const fin_type = vm.typeOf(-1);
             if (fin_type == .function) {
                 vm.pushValue(ARG);
@@ -6106,7 +6318,7 @@ const Ffi = struct {
                 // [cd, fin] -> [fin, cd]
                 vm.pushValue(ARG);
                 vm.remove(1);
-                const nret = singleton.call(vm);
+                const nret = self.call(vm);
                 if (nret > 0) vm.pop(nret);
             } else vm.pop(1); // non-callable __gc field
         }
@@ -6115,71 +6327,71 @@ const Ffi = struct {
     }
 
     // Integer indexing for array and vector cdata. Pointers use ffi.ptr_deref.
-    pub fn arr_index(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn arrIndex(self: @This(), vm: *zlua.Lua) i32 {
         const CDATA = 1;
         const KEY = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiArrindexMissingArgs, "ffi.arr_index expects a CData and an integer index", .{});
-        if (!CData.is(vm, CDATA)) log.lua.err(vm, error.FfiArrindexCdataExpectedCData, "ffi.arr_index first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
-        if (vm.typeOf(KEY) != .number) log.lua.err(vm, error.FfiArrindexKeyExpectedNumber, "ffi.arr_index index must be an integer", .{ .lua_type = vm.typeOf(KEY) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiArrindexMissingArgs, "ffi.arr_index expects a CData and an integer index", .{});
+        if (!CData.is(vm, CDATA)) report.lua.err(vm, error.FfiArrindexCdataExpectedCData, "ffi.arr_index first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
+        if (vm.typeOf(KEY) != .number) report.lua.err(vm, error.FfiArrindexKeyExpectedNumber, "ffi.arr_index index must be an integer", .{ .lua_type = vm.typeOf(KEY) });
 
-        const cd = vm.toUserdata(CData, CDATA) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.arr_index", .{});
+        const cd = vm.toUserdata(CData, CDATA) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.arr_index", .{});
 
-        if (cd.ctype.inner != .array) log.lua.err(vm, error.FfiArrindexNotArray, "ffi.arr_index expects an array cdata", .{ .type = @tagName(cd.ctype.inner) });
-        const index = vm.toInteger(KEY) catch |err| log.fatal(err, "Occured when reading index for ffi.arr_index", .{});
+        if (cd.ctype.inner != .array) report.lua.err(vm, error.FfiArrindexNotArray, "ffi.arr_index expects an array cdata", .{ .type = @tagName(cd.ctype.inner) });
+        const index = vm.toInteger(KEY) catch |err| report.fatal(err, "Occured when reading index for ffi.arr_index", .{});
         const child = self.cdataItem(vm, cd, index);
         child.push(vm);
         return 1;
     }
 
     // Field access for struct cdata by name.
-    pub fn struct_index(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn structIndex(self: @This(), vm: *zlua.Lua) i32 {
         const CDATA = 1;
         const KEY = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiStructindexMissingArgs, "ffi.struct_index expects a CData and a field name string", .{});
-        if (!CData.is(vm, CDATA)) log.lua.err(vm, error.FfiStructindexCdataExpectedCData, "ffi.struct_index first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
-        if (vm.typeOf(KEY) != .string) log.lua.err(vm, error.FfiStructindexKeyExpectedString, "ffi.struct_index field name must be a string", .{ .lua_type = vm.typeOf(KEY) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiStructindexMissingArgs, "ffi.struct_index expects a CData and a field name string", .{});
+        if (!CData.is(vm, CDATA)) report.lua.err(vm, error.FfiStructindexCdataExpectedCData, "ffi.struct_index first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
+        if (vm.typeOf(KEY) != .string) report.lua.err(vm, error.FfiStructindexKeyExpectedString, "ffi.struct_index field name must be a string", .{ .lua_type = vm.typeOf(KEY) });
 
-        const cd = vm.toUserdata(CData, CDATA) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.struct_index", .{});
-        if (cd.ctype.inner != .@"struct") log.lua.err(vm, error.FfiStructindexNotStruct, "ffi.struct_index expects a struct cdata", .{ .type = @tagName(cd.ctype.inner) });
+        const cd = vm.toUserdata(CData, CDATA) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.struct_index", .{});
+        if (cd.ctype.inner != .@"struct") report.lua.err(vm, error.FfiStructindexNotStruct, "ffi.struct_index expects a struct cdata", .{ .type = @tagName(cd.ctype.inner) });
 
-        const name = vm.toString(KEY) catch |err| log.fatal(err, "Occured when reading field name for ffi.struct_index", .{});
+        const name = vm.toString(KEY) catch |err| report.fatal(err, "Occured when reading field name for ffi.struct_index", .{});
         if (self.tryCdataField(cd, name)) |child| {
             child.push(vm);
             return 1;
         }
-        log.lua.err(vm, error.FfiStructindexFieldNotFound, "unknown field on struct cdata", .{ .name = name });
+        report.lua.err(vm, error.FfiStructindexFieldNotFound, "unknown field on struct cdata", .{ .name = name });
     }
 
     // Field access for union cdata by name.
-    pub fn union_index(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn unionIndex(self: @This(), vm: *zlua.Lua) i32 {
         const CDATA = 1;
         const KEY = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiUnionindexMissingArgs, "ffi.union_index expects a CData and a field name string", .{});
-        if (!CData.is(vm, CDATA)) log.lua.err(vm, error.FfiUnionindexCdataExpectedCData, "ffi.union_index first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
-        if (vm.typeOf(KEY) != .string) log.lua.err(vm, error.FfiUnionindexKeyExpectedString, "ffi.union_index field name must be a string", .{ .lua_type = vm.typeOf(KEY) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiUnionindexMissingArgs, "ffi.union_index expects a CData and a field name string", .{});
+        if (!CData.is(vm, CDATA)) report.lua.err(vm, error.FfiUnionindexCdataExpectedCData, "ffi.union_index first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
+        if (vm.typeOf(KEY) != .string) report.lua.err(vm, error.FfiUnionindexKeyExpectedString, "ffi.union_index field name must be a string", .{ .lua_type = vm.typeOf(KEY) });
 
-        const cd = vm.toUserdata(CData, CDATA) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.union_index", .{});
-        if (cd.ctype.inner != .@"union") log.lua.err(vm, error.FfiUnionindexNotUnion, "ffi.union_index expects a union cdata", .{ .type = @tagName(cd.ctype.inner) });
+        const cd = vm.toUserdata(CData, CDATA) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.union_index", .{});
+        if (cd.ctype.inner != .@"union") report.lua.err(vm, error.FfiUnionindexNotUnion, "ffi.union_index expects a union cdata", .{ .type = @tagName(cd.ctype.inner) });
 
-        const name = vm.toString(KEY) catch |err| log.fatal(err, "Occured when reading field name for ffi.union_index", .{});
+        const name = vm.toString(KEY) catch |err| report.fatal(err, "Occured when reading field name for ffi.union_index", .{});
         if (self.tryCdataField(cd, name)) |child| {
             child.push(vm);
             return 1;
         }
-        log.lua.err(vm, error.FfiUnionindexFieldNotFound, "unknown field on union cdata", .{ .name = name });
+        report.lua.err(vm, error.FfiUnionindexFieldNotFound, "unknown field on union cdata", .{ .name = name });
     }
 
-    pub fn vec_index(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn vecIndex(self: @This(), vm: *zlua.Lua) i32 {
         const CDATA = 1;
         const KEY = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiVecindexMissingArgs, "ffi.vec_index expects a CData and an integer index", .{});
-        if (!CData.is(vm, CDATA)) log.lua.err(vm, error.FfiVecindexCdataExpectedCData, "ffi.vec_index first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
-        if (vm.typeOf(KEY) != .number) log.lua.err(vm, error.FfiVecindexKeyExpectedNumber, "ffi.vec_index index must be an integer", .{ .lua_type = vm.typeOf(KEY) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiVecindexMissingArgs, "ffi.vec_index expects a CData and an integer index", .{});
+        if (!CData.is(vm, CDATA)) report.lua.err(vm, error.FfiVecindexCdataExpectedCData, "ffi.vec_index first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
+        if (vm.typeOf(KEY) != .number) report.lua.err(vm, error.FfiVecindexKeyExpectedNumber, "ffi.vec_index index must be an integer", .{ .lua_type = vm.typeOf(KEY) });
 
-        const cd = vm.toUserdata(CData, CDATA) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.vec_index", .{});
+        const cd = vm.toUserdata(CData, CDATA) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.vec_index", .{});
 
-        if (cd.ctype.inner != .vector) log.lua.err(vm, error.FfiVecindexNotVector, "ffi.vec_index expects a vector cdata", .{ .type = @tagName(cd.ctype.inner) });
-        const index = vm.toInteger(KEY) catch |err| log.fatal(err, "Occured when reading index for ffi.vec_index", .{});
+        if (cd.ctype.inner != .vector) report.lua.err(vm, error.FfiVecindexNotVector, "ffi.vec_index expects a vector cdata", .{ .type = @tagName(cd.ctype.inner) });
+        const index = vm.toInteger(KEY) catch |err| report.fatal(err, "Occured when reading index for ffi.vec_index", .{});
         const child = self.cdataItem(vm, cd, index);
         child.push(vm);
         return 1;
@@ -6203,19 +6415,19 @@ const Ffi = struct {
 
     // Write into an array element: ffi.arr_new_index(arr, index, value).
     // Value must be CData (no plain Lua numbers/strings/tables).
-    pub fn arr_new_index(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn arrNewIndex(self: @This(), vm: *zlua.Lua) i32 {
         const CDATA = 1;
         const KEY = 2;
         const VALUE = 3;
-        if (vm.getTop() < 3) log.lua.err(vm, error.FfiArrnewindexMissingArgs, "ffi.arr_new_index expects a CData, an integer index and a CData value", .{});
-        if (!CData.is(vm, CDATA)) log.lua.err(vm, error.FfiArrnewindexCdataExpectedCData, "ffi.arr_new_index first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
-        if (vm.typeOf(KEY) != .number) log.lua.err(vm, error.FfiArrnewindexKeyExpectedNumber, "ffi.arr_new_index index must be an integer", .{ .lua_type = vm.typeOf(KEY) });
-        if (!CData.is(vm, VALUE)) log.lua.err(vm, error.FfiArrnewindexValueExpectedCData, "ffi.arr_new_index value argument expects a CData userdata", .{ .lua_type = vm.typeOf(VALUE) });
+        if (vm.getTop() < 3) report.lua.err(vm, error.FfiArrnewindexMissingArgs, "ffi.arr_new_index expects a CData, an integer index and a CData value", .{});
+        if (!CData.is(vm, CDATA)) report.lua.err(vm, error.FfiArrnewindexCdataExpectedCData, "ffi.arr_new_index first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
+        if (vm.typeOf(KEY) != .number) report.lua.err(vm, error.FfiArrnewindexKeyExpectedNumber, "ffi.arr_new_index index must be an integer", .{ .lua_type = vm.typeOf(KEY) });
+        if (!CData.is(vm, VALUE)) report.lua.err(vm, error.FfiArrnewindexValueExpectedCData, "ffi.arr_new_index value argument expects a CData userdata", .{ .lua_type = vm.typeOf(VALUE) });
 
-        const cd = vm.toUserdata(CData, CDATA) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.arr_new_index", .{});
-        if (cd.ctype.inner != .array) log.lua.err(vm, error.FfiArrnewindexNotArray, "ffi.arr_new_index expects an array cdata", .{ .type = @tagName(cd.ctype.inner) });
+        const cd = vm.toUserdata(CData, CDATA) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.arr_new_index", .{});
+        if (cd.ctype.inner != .array) report.lua.err(vm, error.FfiArrnewindexNotArray, "ffi.arr_new_index expects an array cdata", .{ .type = @tagName(cd.ctype.inner) });
 
-        const index = vm.toInteger(KEY) catch |err| log.fatal(err, "Occured when reading index for ffi.arr_new_index", .{});
+        const index = vm.toInteger(KEY) catch |err| report.fatal(err, "Occured when reading index for ffi.arr_new_index", .{});
         const child = self.cdataItem(vm, cd, index);
         self.writeChildValue(vm, &child, VALUE);
         return 0;
@@ -6223,15 +6435,15 @@ const Ffi = struct {
 
     // Write into the pointer element: ffi.ptr_new_deref(ptr, value).
     // Value must be CData (no plain Lua numbers/strings/tables).
-    pub fn ptr_new_deref(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn ptrNewDeref(self: @This(), vm: *zlua.Lua) i32 {
         const CDATA = 1;
         const VALUE = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiPtrnewderefMissingArgs, "ffi.ptr_new_deref expects a CData and a CData value", .{});
-        if (!CData.is(vm, CDATA)) log.lua.err(vm, error.FfiPtrnewderefCdataExpectedCData, "ffi.ptr_new_deref first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
-        if (!CData.is(vm, VALUE)) log.lua.err(vm, error.FfiPtrnewderefValueExpectedCData, "ffi.ptr_new_deref value argument expects a CData userdata", .{ .lua_type = vm.typeOf(VALUE) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiPtrnewderefMissingArgs, "ffi.ptr_new_deref expects a CData and a CData value", .{});
+        if (!CData.is(vm, CDATA)) report.lua.err(vm, error.FfiPtrnewderefCdataExpectedCData, "ffi.ptr_new_deref first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
+        if (!CData.is(vm, VALUE)) report.lua.err(vm, error.FfiPtrnewderefValueExpectedCData, "ffi.ptr_new_deref value argument expects a CData userdata", .{ .lua_type = vm.typeOf(VALUE) });
 
-        const cd = vm.toUserdata(CData, CDATA) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.ptr_new_deref", .{});
-        if (cd.ctype.inner != .pointer) log.lua.err(vm, error.FfiPtrnewindexNotPointer, "ffi.ptr_new_deref expects a pointer cdata", .{ .type = @tagName(cd.ctype.inner) });
+        const cd = vm.toUserdata(CData, CDATA) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.ptr_new_deref", .{});
+        if (cd.ctype.inner != .pointer) report.lua.err(vm, error.FfiPtrnewindexNotPointer, "ffi.ptr_new_deref expects a pointer cdata", .{ .type = @tagName(cd.ctype.inner) });
 
         const child = self.cdataItem(vm, cd, 0);
         self.writeChildValue(vm, &child, VALUE);
@@ -6240,41 +6452,41 @@ const Ffi = struct {
 
     // Write into a struct field: ffi.struct_new_index(st, "field", value).
     // Value must be CData (no plain Lua numbers/strings/tables).
-    pub fn struct_new_index(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn structNewIndex(self: @This(), vm: *zlua.Lua) i32 {
         const CDATA = 1;
         const KEY = 2;
         const VALUE = 3;
-        if (vm.getTop() < 3) log.lua.err(vm, error.FfiStructnewindexMissingArgs, "ffi.struct_new_index expects a CData, a field name string and a CData value", .{});
-        if (!CData.is(vm, CDATA)) log.lua.err(vm, error.FfiStructNewindexCdataExpectedCData, "ffi.struct_new_index first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
-        if (vm.typeOf(KEY) != .string) log.lua.err(vm, error.FfiStructnewindexKeyExpectedString, "ffi.struct_new_index field name must be a string", .{ .lua_type = vm.typeOf(KEY) });
-        if (!CData.is(vm, VALUE)) log.lua.err(vm, error.FfiStructnewindexValueExpectedCData, "ffi.struct_new_index value argument expects a CData userdata", .{ .lua_type = vm.typeOf(VALUE) });
+        if (vm.getTop() < 3) report.lua.err(vm, error.FfiStructnewindexMissingArgs, "ffi.struct_new_index expects a CData, a field name string and a CData value", .{});
+        if (!CData.is(vm, CDATA)) report.lua.err(vm, error.FfiStructNewindexCdataExpectedCData, "ffi.struct_new_index first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
+        if (vm.typeOf(KEY) != .string) report.lua.err(vm, error.FfiStructnewindexKeyExpectedString, "ffi.struct_new_index field name must be a string", .{ .lua_type = vm.typeOf(KEY) });
+        if (!CData.is(vm, VALUE)) report.lua.err(vm, error.FfiStructnewindexValueExpectedCData, "ffi.struct_new_index value argument expects a CData userdata", .{ .lua_type = vm.typeOf(VALUE) });
 
-        const cd = vm.toUserdata(CData, CDATA) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.struct_new_index", .{});
-        if (cd.ctype.inner != .@"struct") log.lua.err(vm, error.FfiStructnewindexNotStruct, "ffi.struct_new_index expects a struct cdata", .{ .type = @tagName(cd.ctype.inner) });
+        const cd = vm.toUserdata(CData, CDATA) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.struct_new_index", .{});
+        if (cd.ctype.inner != .@"struct") report.lua.err(vm, error.FfiStructnewindexNotStruct, "ffi.struct_new_index expects a struct cdata", .{ .type = @tagName(cd.ctype.inner) });
 
-        const name = vm.toString(KEY) catch |err| log.fatal(err, "Occured when reading field name for ffi.struct_new_index", .{});
+        const name = vm.toString(KEY) catch |err| report.fatal(err, "Occured when reading field name for ffi.struct_new_index", .{});
         if (self.tryCdataField(cd, name)) |child| {
             self.writeChildValue(vm, &child, VALUE);
             return 0;
         }
-        log.lua.err(vm, error.FfiStructnewindexFieldNotFound, "unknown field on struct cdata", .{ .name = name });
+        report.lua.err(vm, error.FfiStructnewindexFieldNotFound, "unknown field on struct cdata", .{ .name = name });
     }
 
     // Write into a union field: ffi.union_new_index(u, "field", value).
     // Value must be CData (no plain Lua numbers/strings/tables).
-    pub fn union_new_index(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn unionNewIndex(self: @This(), vm: *zlua.Lua) i32 {
         const CDATA = 1;
         const KEY = 2;
         const VALUE = 3;
-        if (vm.getTop() < 3) log.lua.err(vm, error.FfiUnionnewindexMissingArgs, "ffi.union_new_index expects a CData, a field name string and a CData value", .{});
-        if (!CData.is(vm, CDATA)) log.lua.err(vm, error.FfiUnionnewindexCdataExpectedCData, "ffi.union_new_index first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
-        if (vm.typeOf(KEY) != .string) log.lua.err(vm, error.FfiUnionnewindexKeyExpectedString, "ffi.union_new_index field name must be a string", .{ .lua_type = vm.typeOf(KEY) });
-        if (!CData.is(vm, VALUE)) log.lua.err(vm, error.FfiUnionnewindexValueExpectedCData, "ffi.union_new_index value argument expects a CData userdata", .{ .lua_type = vm.typeOf(VALUE) });
+        if (vm.getTop() < 3) report.lua.err(vm, error.FfiUnionnewindexMissingArgs, "ffi.union_new_index expects a CData, a field name string and a CData value", .{});
+        if (!CData.is(vm, CDATA)) report.lua.err(vm, error.FfiUnionnewindexCdataExpectedCData, "ffi.union_new_index first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
+        if (vm.typeOf(KEY) != .string) report.lua.err(vm, error.FfiUnionnewindexKeyExpectedString, "ffi.union_new_index field name must be a string", .{ .lua_type = vm.typeOf(KEY) });
+        if (!CData.is(vm, VALUE)) report.lua.err(vm, error.FfiUnionnewindexValueExpectedCData, "ffi.union_new_index value argument expects a CData userdata", .{ .lua_type = vm.typeOf(VALUE) });
 
-        const cd = vm.toUserdata(CData, CDATA) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.union_new_index", .{});
-        if (cd.ctype.inner != .@"union") log.lua.err(vm, error.FfiUnionnewindexNotUnion, "ffi.union_new_index expects a union cdata", .{ .type = @tagName(cd.ctype.inner) });
+        const cd = vm.toUserdata(CData, CDATA) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.union_new_index", .{});
+        if (cd.ctype.inner != .@"union") report.lua.err(vm, error.FfiUnionnewindexNotUnion, "ffi.union_new_index expects a union cdata", .{ .type = @tagName(cd.ctype.inner) });
 
-        const name = vm.toString(KEY) catch |err| log.fatal(err, "Occured when reading field name for ffi.union_new_index", .{});
+        const name = vm.toString(KEY) catch |err| report.fatal(err, "Occured when reading field name for ffi.union_new_index", .{});
         if (self.tryCdataField(cd, name)) |child| {
             self.writeChildValue(vm, &child, VALUE);
             // Remember the active member for tostring (alias the stable field
@@ -6289,24 +6501,24 @@ const Ffi = struct {
             };
             return 0;
         }
-        log.lua.err(vm, error.FfiUnionnewindexFieldNotFound, "unknown field on union cdata", .{ .name = name });
+        report.lua.err(vm, error.FfiUnionnewindexFieldNotFound, "unknown field on union cdata", .{ .name = name });
     }
 
     // Write into a vector lane: ffi.vec_new_index(vec, index, value).
     // Value must be CData (no plain Lua numbers/strings/tables).
-    pub fn vec_new_index(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn vecNewIndex(self: @This(), vm: *zlua.Lua) i32 {
         const CDATA = 1;
         const KEY = 2;
         const VALUE = 3;
-        if (vm.getTop() < 3) log.lua.err(vm, error.FfiVecnewindexMissingArgs, "ffi.vec_new_index expects a CData, an integer index and a CData value", .{});
-        if (!CData.is(vm, CDATA)) log.lua.err(vm, error.FfiVecnewindexCdataExpectedCData, "ffi.vec_new_index first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
-        if (vm.typeOf(KEY) != .number) log.lua.err(vm, error.FfiVecnewindexKeyExpectedNumber, "ffi.vec_new_index index must be an integer", .{ .lua_type = vm.typeOf(KEY) });
-        if (!CData.is(vm, VALUE)) log.lua.err(vm, error.FfiVecnewindexValueExpectedCData, "ffi.vec_new_index value argument expects a CData userdata", .{ .lua_type = vm.typeOf(VALUE) });
+        if (vm.getTop() < 3) report.lua.err(vm, error.FfiVecnewindexMissingArgs, "ffi.vec_new_index expects a CData, an integer index and a CData value", .{});
+        if (!CData.is(vm, CDATA)) report.lua.err(vm, error.FfiVecnewindexCdataExpectedCData, "ffi.vec_new_index first argument expects a CData userdata", .{ .lua_type = vm.typeOf(CDATA) });
+        if (vm.typeOf(KEY) != .number) report.lua.err(vm, error.FfiVecnewindexKeyExpectedNumber, "ffi.vec_new_index index must be an integer", .{ .lua_type = vm.typeOf(KEY) });
+        if (!CData.is(vm, VALUE)) report.lua.err(vm, error.FfiVecnewindexValueExpectedCData, "ffi.vec_new_index value argument expects a CData userdata", .{ .lua_type = vm.typeOf(VALUE) });
 
-        const cd = vm.toUserdata(CData, CDATA) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.vec_new_index", .{});
-        if (cd.ctype.inner != .vector) log.lua.err(vm, error.FfiVecnewindexNotVector, "ffi.vec_new_index expects a vector cdata", .{ .type = @tagName(cd.ctype.inner) });
+        const cd = vm.toUserdata(CData, CDATA) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.vec_new_index", .{});
+        if (cd.ctype.inner != .vector) report.lua.err(vm, error.FfiVecnewindexNotVector, "ffi.vec_new_index expects a vector cdata", .{ .type = @tagName(cd.ctype.inner) });
 
-        const index = vm.toInteger(KEY) catch |err| log.fatal(err, "Occured when reading index for ffi.vec_new_index", .{});
+        const index = vm.toInteger(KEY) catch |err| report.fatal(err, "Occured when reading index for ffi.vec_new_index", .{});
         const child = self.cdataItem(vm, cd, index);
         self.writeChildValue(vm, &child, VALUE);
         return 0;
@@ -6333,9 +6545,9 @@ const Ffi = struct {
     const VecOp = enum { add, sub, mul, div, mod, unm, pow, band, bor, bxor, bnot, shl, shr };
 
     fn vecRequireVector(vm: *zlua.Lua, index: i32, what: []const u8) *CData {
-        if (!CData.is(vm, index)) log.lua.err(vm, error.FfiVecExpectedVector, "vector arithmetic expects vector cdata", .{ .op = what, .lua_type = vm.typeOf(index) });
-        const cd = vm.toUserdata(CData, index) catch |err| log.fatal(err, "vector arithmetic CData", .{});
-        if (cd.ctype.inner != .vector) log.lua.err(vm, error.FfiVecExpectedVector, "vector arithmetic expects vector cdata", .{ .op = what, .type = @tagName(cd.ctype.inner) });
+        if (!CData.is(vm, index)) report.lua.err(vm, error.FfiVecExpectedVector, "vector arithmetic expects vector cdata", .{ .op = what, .lua_type = vm.typeOf(index) });
+        const cd = vm.toUserdata(CData, index) catch |err| report.fatal(err, "vector arithmetic CData", .{});
+        if (cd.ctype.inner != .vector) report.lua.err(vm, error.FfiVecExpectedVector, "vector arithmetic expects vector cdata", .{ .op = what, .type = @tagName(cd.ctype.inner) });
         return cd;
     }
 
@@ -6343,7 +6555,8 @@ const Ffi = struct {
         _ = vm;
         const sz = ct.sizeOf();
         const al = ct.alignOf();
-        const mem = allocAligned(self.arena, al, if (sz == 0) 1 else sz) catch |err| log.fatal(err, "alloc vector result", .{});
+        const arena_allocator = self.arena.allocator();
+        const mem = allocAligned(arena_allocator, al, if (sz == 0) 1 else sz) catch |err| report.fatal(err, "alloc vector result", .{});
         @memset(mem, 0);
         var cd: CData = undefined;
         cd.init(ct, mem.ptr);
@@ -6653,69 +6866,69 @@ const Ffi = struct {
         switch (elem.inner) {
             .float => |f| {
                 const v: f64 = switch (vm.typeOf(index)) {
-                    .number => vm.toNumber(index) catch |err| log.fatal(err, "vec scalar float", .{}),
+                    .number => vm.toNumber(index) catch |err| report.fatal(err, "vec scalar float", .{}),
                     .userdata => blk: {
-                        if (!CData.is(vm, index)) log.lua.err(vm, error.FfiVecBadScalar, "vector scalar operand expects a number or scalar cdata", .{});
-                        const cd = vm.toUserdata(CData, index) catch |err| log.fatal(err, "vec scalar cdata", .{});
+                        if (!CData.is(vm, index)) report.lua.err(vm, error.FfiVecBadScalar, "vector scalar operand expects a number or scalar cdata", .{});
+                        const cd = vm.toUserdata(CData, index) catch |err| report.fatal(err, "vec scalar cdata", .{});
                         const ptr: [*]const u8 = @ptrCast(cd.value);
                         break :blk switch (cd.ctype.inner) {
                             .float => |sf| switch (sf) {
                                 .float => @as(f64, @as(*align(1) const f32, @ptrCast(ptr)).*),
                                 .double => @as(*align(1) const f64, @ptrCast(ptr)).*,
-                                else => log.lua.err(vm, error.FfiVecBadScalar, "unsupported float scalar for vector op", .{}),
+                                else => report.lua.err(vm, error.FfiVecBadScalar, "unsupported float scalar for vector op", .{}),
                             },
-                            .int => |si| @as(f64, @floatFromInt(readCDataInteger(cd, si) catch |err| log.fatal(err, "vec scalar int->float", .{}))),
-                            else => log.lua.err(vm, error.FfiVecBadScalar, "vector scalar operand expects a number or scalar cdata", .{ .type = @tagName(cd.ctype.inner) }),
+                            .int => |si| @as(f64, @floatFromInt(readCDataInteger(cd, si) catch |err| report.fatal(err, "vec scalar int->float", .{}))),
+                            else => report.lua.err(vm, error.FfiVecBadScalar, "vector scalar operand expects a number or scalar cdata", .{ .type = @tagName(cd.ctype.inner) }),
                         };
                     },
-                    else => log.lua.err(vm, error.FfiVecBadScalar, "vector scalar operand expects a number or scalar cdata", .{ .lua_type = vm.typeOf(index) }),
+                    else => report.lua.err(vm, error.FfiVecBadScalar, "vector scalar operand expects a number or scalar cdata", .{ .lua_type = vm.typeOf(index) }),
                 };
                 _ = f;
                 return .{ .i64_bits = 0, .f64_val = v, .is_float = true };
             },
             .int, .bool => {
                 const n: i64 = switch (vm.typeOf(index)) {
-                    .number => vm.toInteger(index) catch log.lua.err(vm, error.FfiVecBadScalar, "vector integer scalar expects an exact integer", .{}),
+                    .number => vm.toInteger(index) catch report.lua.err(vm, error.FfiVecBadScalar, "vector integer scalar expects an exact integer", .{}),
                     .userdata => blk: {
-                        if (!CData.is(vm, index)) log.lua.err(vm, error.FfiVecBadScalar, "vector scalar operand expects a number or scalar cdata", .{});
-                        const cd = vm.toUserdata(CData, index) catch |err| log.fatal(err, "vec scalar cdata", .{});
+                        if (!CData.is(vm, index)) report.lua.err(vm, error.FfiVecBadScalar, "vector scalar operand expects a number or scalar cdata", .{});
+                        const cd = vm.toUserdata(CData, index) catch |err| report.fatal(err, "vec scalar cdata", .{});
                         break :blk switch (cd.ctype.inner) {
-                            .int => |si| readCDataInteger(cd, si) catch |err| log.fatal(err, "vec scalar int", .{}),
+                            .int => |si| readCDataInteger(cd, si) catch |err| report.fatal(err, "vec scalar int", .{}),
                             .bool => if (@as(*const u8, @ptrCast(cd.value)).* != 0) @as(i64, 1) else 0,
                             .float => |sf| blk2: {
                                 const ptr: [*]const u8 = @ptrCast(cd.value);
                                 const fv: f64 = switch (sf) {
                                     .float => @as(f64, @as(*align(1) const f32, @ptrCast(ptr)).*),
                                     .double => @as(*align(1) const f64, @ptrCast(ptr)).*,
-                                    else => log.lua.err(vm, error.FfiVecBadScalar, "unsupported float scalar for vector op", .{}),
+                                    else => report.lua.err(vm, error.FfiVecBadScalar, "unsupported float scalar for vector op", .{}),
                                 };
                                 break :blk2 @intFromFloat(fv);
                             },
-                            else => log.lua.err(vm, error.FfiVecBadScalar, "vector scalar operand expects a number or scalar cdata", .{ .type = @tagName(cd.ctype.inner) }),
+                            else => report.lua.err(vm, error.FfiVecBadScalar, "vector scalar operand expects a number or scalar cdata", .{ .type = @tagName(cd.ctype.inner) }),
                         };
                     },
-                    else => log.lua.err(vm, error.FfiVecBadScalar, "vector scalar operand expects a number or scalar cdata", .{ .lua_type = vm.typeOf(index) }),
+                    else => report.lua.err(vm, error.FfiVecBadScalar, "vector scalar operand expects a number or scalar cdata", .{ .lua_type = vm.typeOf(index) }),
                 };
                 return .{ .i64_bits = n, .f64_val = 0, .is_float = false };
             },
-            else => log.lua.err(vm, error.FfiVecUnsupportedElem, "vector arithmetic only supports integer and float element types", .{ .type = @tagName(elem.inner) }),
+            else => report.lua.err(vm, error.FfiVecUnsupportedElem, "vector arithmetic only supports integer and float element types", .{ .type = @tagName(elem.inner) }),
         }
     }
 
     fn vecBinary(self: *@This(), vm: *zlua.Lua, op: VecOp) i32 {
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiVecMissingArgs, "vector binary op expects two operands", .{ .op = @tagName(op) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiVecMissingArgs, "vector binary op expects two operands", .{ .op = @tagName(op) });
         const a = vecRequireVector(vm, 1, @tagName(op));
         const a_vec = a.ctype.inner.vector;
         const len = a_vec.len;
         const elem = a_vec.item;
         const elem_sz = elem.sizeOf();
-        if (len == 0 or elem_sz == 0) log.lua.err(vm, error.FfiVecUnsupportedElem, "vector has zero length or incomplete element type", .{});
+        if (len == 0 or elem_sz == 0) report.lua.err(vm, error.FfiVecUnsupportedElem, "vector has zero length or incomplete element type", .{});
 
         // Second operand must be a same-length vector cdata (no scalar splat).
         const b = vecRequireVector(vm, 2, @tagName(op));
         const b_vec = b.ctype.inner.vector;
-        if (b_vec.len != len) log.lua.err(vm, error.FfiVecLengthMismatch, "vector operands must have the same length", .{ .a = len, .b = b_vec.len });
-        if (b_vec.item.sizeOf() != elem_sz) log.lua.err(vm, error.FfiVecTypeMismatch, "vector operands must have the same element size", .{});
+        if (b_vec.len != len) report.lua.err(vm, error.FfiVecLengthMismatch, "vector operands must have the same length", .{ .a = len, .b = b_vec.len });
+        if (b_vec.item.sizeOf() != elem_sz) report.lua.err(vm, error.FfiVecTypeMismatch, "vector operands must have the same element size", .{});
         const b_base: [*]const u8 = @ptrCast(b.value);
 
         var result = self.vecAllocResult(vm, a.ctype);
@@ -6743,10 +6956,10 @@ const Ffi = struct {
                             .add => av + bv,
                             .sub => av - bv,
                             .mul => av * bv,
-                            .div => if (bv == 0) log.lua.err(vm, error.FfiVecDivByZero, "vector division by zero", .{}) else av / bv,
-                            .mod => if (bv == 0) log.lua.err(vm, error.FfiVecDivByZero, "vector modulo by zero", .{}) else @rem(av, bv),
+                            .div => if (bv == 0) report.lua.err(vm, error.FfiVecDivByZero, "vector division by zero", .{}) else av / bv,
+                            .mod => if (bv == 0) report.lua.err(vm, error.FfiVecDivByZero, "vector modulo by zero", .{}) else @rem(av, bv),
                             .pow => std.math.pow(f32, av, bv),
-                            else => log.lua.err(vm, error.FfiVecUnsupportedOp, "bitwise/shift ops are not defined for float vectors", .{ .op = @tagName(op) }),
+                            else => report.lua.err(vm, error.FfiVecUnsupportedOp, "bitwise/shift ops are not defined for float vectors", .{ .op = @tagName(op) }),
                         };
                         @as(*align(1) f32, @ptrCast(out + off)).* = r;
                     },
@@ -6757,14 +6970,14 @@ const Ffi = struct {
                             .add => av + bv,
                             .sub => av - bv,
                             .mul => av * bv,
-                            .div => if (bv == 0) log.lua.err(vm, error.FfiVecDivByZero, "vector division by zero", .{}) else av / bv,
-                            .mod => if (bv == 0) log.lua.err(vm, error.FfiVecDivByZero, "vector modulo by zero", .{}) else @rem(av, bv),
+                            .div => if (bv == 0) report.lua.err(vm, error.FfiVecDivByZero, "vector division by zero", .{}) else av / bv,
+                            .mod => if (bv == 0) report.lua.err(vm, error.FfiVecDivByZero, "vector modulo by zero", .{}) else @rem(av, bv),
                             .pow => std.math.pow(f64, av, bv),
-                            else => log.lua.err(vm, error.FfiVecUnsupportedOp, "bitwise/shift ops are not defined for float vectors", .{ .op = @tagName(op) }),
+                            else => report.lua.err(vm, error.FfiVecUnsupportedOp, "bitwise/shift ops are not defined for float vectors", .{ .op = @tagName(op) }),
                         };
                         @as(*align(1) f64, @ptrCast(out + off)).* = r;
                     },
-                    else => log.lua.err(vm, error.FfiVecUnsupportedElem, "unsupported float element type for vector arithmetic", .{}),
+                    else => report.lua.err(vm, error.FfiVecUnsupportedElem, "unsupported float element type for vector arithmetic", .{}),
                 },
                 .int => |si| {
                     // Work in i64 / u64 bit patterns with wraparound, then truncate.
@@ -6779,7 +6992,7 @@ const Ffi = struct {
                         .ulong => @as(i64, @bitCast(@as(u64, @as(*align(1) const c_ulong, @ptrCast(ap)).*))),
                         .long_long => @as(*align(1) const i64, @ptrCast(ap)).*,
                         .ulong_long => @as(i64, @bitCast(@as(*align(1) const u64, @ptrCast(ap)).*)),
-                        else => log.lua.err(vm, error.FfiVecUnsupportedElem, "unsupported integer element type for vector arithmetic", .{}),
+                        else => report.lua.err(vm, error.FfiVecUnsupportedElem, "unsupported integer element type for vector arithmetic", .{}),
                     };
                     const bv_bits: i64 = switch (si) {
                         .char, .schar => @as(i64, @as(*align(1) const i8, @ptrCast(bp)).*),
@@ -6807,8 +7020,8 @@ const Ffi = struct {
                                 .add => au +% bu,
                                 .sub => au -% bu,
                                 .mul => au *% bu,
-                                .div => if (bu == 0) log.lua.err(vm, error.FfiVecDivByZero, "vector division by zero", .{}) else au / bu,
-                                .mod => if (bu == 0) log.lua.err(vm, error.FfiVecDivByZero, "vector modulo by zero", .{}) else au % bu,
+                                .div => if (bu == 0) report.lua.err(vm, error.FfiVecDivByZero, "vector division by zero", .{}) else au / bu,
+                                .mod => if (bu == 0) report.lua.err(vm, error.FfiVecDivByZero, "vector modulo by zero", .{}) else au % bu,
                                 .pow => blk2: {
                                     var res: u64 = 1;
                                     var base = au;
@@ -6825,7 +7038,7 @@ const Ffi = struct {
                                 .bxor => au ^ bu,
                                 .shl => au << @as(u6, @truncate(bu % 64)),
                                 .shr => au >> @as(u6, @truncate(bu % 64)),
-                                else => log.lua.err(vm, error.FfiVecUnsupportedOp, "unsupported vector op for unsigned integer", .{ .op = @tagName(op) }),
+                                else => report.lua.err(vm, error.FfiVecUnsupportedOp, "unsupported vector op for unsigned integer", .{ .op = @tagName(op) }),
                             };
                             break :blk @bitCast(ru);
                         } else {
@@ -6834,17 +7047,17 @@ const Ffi = struct {
                                 .sub => av_bits -% bv_bits,
                                 .mul => av_bits *% bv_bits,
                                 .div => blk2: {
-                                    if (bv_bits == 0) log.lua.err(vm, error.FfiVecDivByZero, "vector division by zero", .{});
+                                    if (bv_bits == 0) report.lua.err(vm, error.FfiVecDivByZero, "vector division by zero", .{});
                                     if (av_bits == std.math.minInt(i64) and bv_bits == -1) break :blk2 std.math.minInt(i64);
                                     break :blk2 @divTrunc(av_bits, bv_bits);
                                 },
                                 .mod => blk2: {
-                                    if (bv_bits == 0) log.lua.err(vm, error.FfiVecDivByZero, "vector modulo by zero", .{});
+                                    if (bv_bits == 0) report.lua.err(vm, error.FfiVecDivByZero, "vector modulo by zero", .{});
                                     if (av_bits == std.math.minInt(i64) and bv_bits == -1) break :blk2 0;
                                     break :blk2 @rem(av_bits, bv_bits);
                                 },
                                 .pow => blk2: {
-                                    if (bv_bits < 0) log.lua.err(vm, error.FfiVecNegativeExponent, "vector integer pow: negative exponent", .{});
+                                    if (bv_bits < 0) report.lua.err(vm, error.FfiVecNegativeExponent, "vector integer pow: negative exponent", .{});
                                     var res: i64 = 1;
                                     var b0 = av_bits;
                                     var e: u64 = @intCast(bv_bits);
@@ -6860,7 +7073,7 @@ const Ffi = struct {
                                 .bxor => av_bits ^ bv_bits,
                                 .shl => av_bits << @as(u6, @truncate(@as(u64, @bitCast(bv_bits)) % 64)),
                                 .shr => av_bits >> @as(u6, @truncate(@as(u64, @bitCast(bv_bits)) % 64)), // arithmetic
-                                else => log.lua.err(vm, error.FfiVecUnsupportedOp, "unsupported vector op for signed integer", .{ .op = @tagName(op) }),
+                                else => report.lua.err(vm, error.FfiVecUnsupportedOp, "unsupported vector op for signed integer", .{ .op = @tagName(op) }),
                             };
                         }
                     };
@@ -6886,11 +7099,11 @@ const Ffi = struct {
                         .add, .bor => if (av != 0 or bv != 0) 1 else 0,
                         .mul, .band => if (av != 0 and bv != 0) 1 else 0,
                         .bxor, .sub => if ((av != 0) != (bv != 0)) 1 else 0,
-                        else => log.lua.err(vm, error.FfiVecUnsupportedOp, "unsupported vector op for bool", .{ .op = @tagName(op) }),
+                        else => report.lua.err(vm, error.FfiVecUnsupportedOp, "unsupported vector op for bool", .{ .op = @tagName(op) }),
                     };
                     out[off] = r;
                 },
-                else => log.lua.err(vm, error.FfiVecUnsupportedElem, "vector arithmetic only supports integer and float element types", .{ .type = @tagName(elem.inner) }),
+                else => report.lua.err(vm, error.FfiVecUnsupportedElem, "vector arithmetic only supports integer and float element types", .{ .type = @tagName(elem.inner) }),
             }
         }
 
@@ -6899,13 +7112,13 @@ const Ffi = struct {
     }
 
     fn vecUnary(self: *@This(), vm: *zlua.Lua, op: VecOp) i32 {
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiVecMissingArgs, "vector unary op expects one operand", .{ .op = @tagName(op) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiVecMissingArgs, "vector unary op expects one operand", .{ .op = @tagName(op) });
         const a = vecRequireVector(vm, 1, @tagName(op));
         const a_vec = a.ctype.inner.vector;
         const len = a_vec.len;
         const elem = a_vec.item;
         const elem_sz = elem.sizeOf();
-        if (len == 0 or elem_sz == 0) log.lua.err(vm, error.FfiVecUnsupportedElem, "vector has zero length or incomplete element type", .{});
+        if (len == 0 or elem_sz == 0) report.lua.err(vm, error.FfiVecUnsupportedElem, "vector has zero length or incomplete element type", .{});
 
         var result = self.vecAllocResult(vm, a.ctype);
         const out: [*]u8 = @ptrCast(@constCast(result.value));
@@ -6927,7 +7140,7 @@ const Ffi = struct {
                         const av = @as(*align(1) const f32, @ptrCast(ap)).*;
                         const r: f32 = switch (op) {
                             .unm => -av,
-                            else => log.lua.err(vm, error.FfiVecUnsupportedOp, "unsupported unary vector op for float", .{ .op = @tagName(op) }),
+                            else => report.lua.err(vm, error.FfiVecUnsupportedOp, "unsupported unary vector op for float", .{ .op = @tagName(op) }),
                         };
                         @as(*align(1) f32, @ptrCast(out + off)).* = r;
                     },
@@ -6935,11 +7148,11 @@ const Ffi = struct {
                         const av = @as(*align(1) const f64, @ptrCast(ap)).*;
                         const r: f64 = switch (op) {
                             .unm => -av,
-                            else => log.lua.err(vm, error.FfiVecUnsupportedOp, "unsupported unary vector op for float", .{ .op = @tagName(op) }),
+                            else => report.lua.err(vm, error.FfiVecUnsupportedOp, "unsupported unary vector op for float", .{ .op = @tagName(op) }),
                         };
                         @as(*align(1) f64, @ptrCast(out + off)).* = r;
                     },
-                    else => log.lua.err(vm, error.FfiVecUnsupportedElem, "unsupported float element type", .{}),
+                    else => report.lua.err(vm, error.FfiVecUnsupportedElem, "unsupported float element type", .{}),
                 },
                 .int => |si| {
                     const av_bits: i64 = switch (si) {
@@ -6953,12 +7166,12 @@ const Ffi = struct {
                         .ulong => @as(i64, @bitCast(@as(u64, @as(*align(1) const c_ulong, @ptrCast(ap)).*))),
                         .long_long => @as(*align(1) const i64, @ptrCast(ap)).*,
                         .ulong_long => @as(i64, @bitCast(@as(*align(1) const u64, @ptrCast(ap)).*)),
-                        else => log.lua.err(vm, error.FfiVecUnsupportedElem, "unsupported integer element type", .{}),
+                        else => report.lua.err(vm, error.FfiVecUnsupportedElem, "unsupported integer element type", .{}),
                     };
                     const r_bits: i64 = switch (op) {
                         .unm => -%av_bits,
                         .bnot => ~av_bits,
-                        else => log.lua.err(vm, error.FfiVecUnsupportedOp, "unsupported unary vector op for integer", .{ .op = @tagName(op) }),
+                        else => report.lua.err(vm, error.FfiVecUnsupportedOp, "unsupported unary vector op for integer", .{ .op = @tagName(op) }),
                     };
                     const bits: u64 = @bitCast(r_bits);
                     switch (si) {
@@ -6979,11 +7192,11 @@ const Ffi = struct {
                     const av: u8 = if (ap[0] != 0) 1 else 0;
                     const r: u8 = switch (op) {
                         .unm, .bnot => if (av != 0) 0 else 1,
-                        else => log.lua.err(vm, error.FfiVecUnsupportedOp, "unsupported unary vector op for bool", .{ .op = @tagName(op) }),
+                        else => report.lua.err(vm, error.FfiVecUnsupportedOp, "unsupported unary vector op for bool", .{ .op = @tagName(op) }),
                     };
                     out[off] = r;
                 },
-                else => log.lua.err(vm, error.FfiVecUnsupportedElem, "vector arithmetic only supports integer and float element types", .{ .type = @tagName(elem.inner) }),
+                else => report.lua.err(vm, error.FfiVecUnsupportedElem, "vector arithmetic only supports integer and float element types", .{ .type = @tagName(elem.inner) }),
             }
         }
 
@@ -6991,55 +7204,55 @@ const Ffi = struct {
         return 1;
     }
 
-    pub fn vec_add(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn vecAdd(self: *@This(), vm: *zlua.Lua) i32 {
         return self.vecBinary(vm, .add);
     }
 
-    pub fn vec_sub(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn vecSub(self: *@This(), vm: *zlua.Lua) i32 {
         return self.vecBinary(vm, .sub);
     }
 
-    pub fn vec_mul(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn vecMul(self: *@This(), vm: *zlua.Lua) i32 {
         return self.vecBinary(vm, .mul);
     }
 
-    pub fn vec_div(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn vecDiv(self: *@This(), vm: *zlua.Lua) i32 {
         return self.vecBinary(vm, .div);
     }
 
-    pub fn vec_mod(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn vecMod(self: *@This(), vm: *zlua.Lua) i32 {
         return self.vecBinary(vm, .mod);
     }
 
-    pub fn vec_unm(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn vecUnm(self: *@This(), vm: *zlua.Lua) i32 {
         return self.vecUnary(vm, .unm);
     }
 
-    pub fn vec_pow(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn vecPow(self: *@This(), vm: *zlua.Lua) i32 {
         return self.vecBinary(vm, .pow);
     }
 
-    pub fn vec_band(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn vecBand(self: *@This(), vm: *zlua.Lua) i32 {
         return self.vecBinary(vm, .band);
     }
 
-    pub fn vec_bor(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn vecBor(self: *@This(), vm: *zlua.Lua) i32 {
         return self.vecBinary(vm, .bor);
     }
 
-    pub fn vec_bxor(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn vecBxor(self: *@This(), vm: *zlua.Lua) i32 {
         return self.vecBinary(vm, .bxor);
     }
 
-    pub fn vec_bnot(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn vecBnot(self: *@This(), vm: *zlua.Lua) i32 {
         return self.vecUnary(vm, .bnot);
     }
 
-    pub fn vec_shl(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn vecShl(self: *@This(), vm: *zlua.Lua) i32 {
         return self.vecBinary(vm, .shl);
     }
 
-    pub fn vec_shr(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn vecShr(self: *@This(), vm: *zlua.Lua) i32 {
         return self.vecBinary(vm, .shr);
     }
 
@@ -7047,9 +7260,9 @@ const Ffi = struct {
     fn pointerAddressFromCData(self: @This(), vm: *zlua.Lua, cd: *const CData) usize {
         _ = self;
         const p: ?*anyopaque = switch (cd.ctype.inner) {
-            .pointer, .null => @as(*const ?*anyopaque, @ptrCast(@alignCast(cd.value))).*,
+            .pointer, .null => @as(*align(1) const ?*anyopaque, @ptrCast(cd.value)).*,
             .func => @ptrCast(@constCast(cd.value)),
-            else => log.lua.err(vm, error.FfiPtrOpExpectedPointer, "pointer operator expects a pointer cdata", .{ .type = @tagName(cd.ctype.inner) }),
+            else => report.lua.err(vm, error.FfiPtrOpExpectedPointer, "pointer operator expects a pointer cdata", .{ .type = @tagName(cd.ctype.inner) }),
         };
         return if (p) |ptr| @intFromPtr(ptr) else 0;
     }
@@ -7060,11 +7273,11 @@ const Ffi = struct {
         _ = self;
         const p = switch (ct.inner) {
             .pointer => |pp| pp,
-            else => log.lua.err(vm, error.FfiPtrOpExpectedPointer, "pointer operator expects a pointer type", .{ .type = @tagName(ct.inner) }),
+            else => report.lua.err(vm, error.FfiPtrOpExpectedPointer, "pointer operator expects a pointer type", .{ .type = @tagName(ct.inner) }),
         };
         if (p.item.inner == .void) return 1;
         const sz = p.item.sizeOf();
-        if (sz == 0) log.lua.err(vm, error.FfiPtrOpIncompletePointee, "cannot perform pointer arithmetic on pointer to incomplete type", .{ .type = @tagName(p.item.inner) });
+        if (sz == 0) report.lua.err(vm, error.FfiPtrOpIncompletePointee, "cannot perform pointer arithmetic on pointer to incomplete type", .{ .type = @tagName(p.item.inner) });
         return sz;
     }
 
@@ -7072,15 +7285,15 @@ const Ffi = struct {
     fn readPointerOffset(self: @This(), vm: *zlua.Lua, index: i32) i64 {
         _ = self;
         return switch (vm.typeOf(index)) {
-            .number => vm.toInteger(index) catch |err| log.fatal(err, "Occured when reading number offset for pointer operator", .{}),
+            .number => vm.toInteger(index) catch |err| report.fatal(err, "Occured when reading number offset for pointer operator", .{}),
             .userdata => if (vm.toUserdata(CData, index) catch null) |src_cd| blk: {
                 switch (src_cd.ctype.inner) {
-                    .int => |si| break :blk readCDataInteger(src_cd, si) catch |err| log.fatal(err, "Occured when reading integer cdata offset for pointer operator", .{}),
-                    .@"enum" => |e| break :blk readCDataInteger(src_cd, e.tag.inner.int) catch |err| log.fatal(err, "Occured when reading enum cdata offset for pointer operator", .{}),
-                    else => log.lua.err(vm, error.FfiPtrOpExpectedInteger, "pointer operator offset expects an integer cdata or Lua number", .{ .type = @tagName(src_cd.ctype.inner) }),
+                    .int => |si| break :blk readCDataInteger(src_cd, si) catch |err| report.fatal(err, "Occured when reading integer cdata offset for pointer operator", .{}),
+                    .@"enum" => |e| break :blk readCDataInteger(src_cd, e.tag.inner.int) catch |err| report.fatal(err, "Occured when reading enum cdata offset for pointer operator", .{}),
+                    else => report.lua.err(vm, error.FfiPtrOpExpectedInteger, "pointer operator offset expects an integer cdata or Lua number", .{ .type = @tagName(src_cd.ctype.inner) }),
                 }
-            } else log.lua.err(vm, error.FfiPtrOpExpectedInteger, "pointer operator offset expects an integer cdata or Lua number", .{ .lua_type = vm.typeOf(index) }),
-            else => log.lua.err(vm, error.FfiPtrOpExpectedInteger, "pointer operator offset expects an integer cdata or Lua number", .{ .lua_type = vm.typeOf(index) }),
+            } else report.lua.err(vm, error.FfiPtrOpExpectedInteger, "pointer operator offset expects an integer cdata or Lua number", .{ .lua_type = vm.typeOf(index) }),
+            else => report.lua.err(vm, error.FfiPtrOpExpectedInteger, "pointer operator offset expects an integer cdata or Lua number", .{ .lua_type = vm.typeOf(index) }),
         };
     }
 
@@ -7104,8 +7317,9 @@ const Ffi = struct {
     fn pushPointerFromAddress(self: *@This(), vm: *zlua.Lua, src_ct: *CType, addr: usize) void {
         const size = src_ct.sizeOf();
         const alignment = src_ct.alignOf();
-        if (size == 0) log.fatal(error.FfiPtrOpZeroSize, "cannot construct pointer of zero size", .{});
-        const mem = allocAligned(self.arena, alignment, size) catch |err| log.fatal(err, "Occured when allocating memory for pointer operator result", .{});
+        if (size == 0) report.fatal(error.FfiPtrOpZeroSize, "cannot construct pointer of zero size", .{});
+        const arena_allocator = self.arena.allocator();
+        const mem = allocAligned(arena_allocator, alignment, size) catch |err| report.fatal(err, "Occured when allocating memory for pointer operator result", .{});
         @as(*?*anyopaque, @ptrCast(@alignCast(mem.ptr))).* = @ptrFromInt(addr);
         var cd: CData = undefined;
         cd.init(src_ct, mem.ptr);
@@ -7113,14 +7327,14 @@ const Ffi = struct {
     }
 
     // ffi.ptr_add(ptr_cd, n) -> ptr_cd + n  (scaled by element size)
-    pub fn ptr_add(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn ptrAdd(self: *@This(), vm: *zlua.Lua) i32 {
         const PTR = 1;
         const OFF = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiPtraddMissingArgs, "ptr_add expects a pointer cdata and an integer offset", .{});
-        if (!CData.is(vm, PTR)) log.lua.err(vm, error.FfiPtraddExpectedCData, "ptr_add first argument expects a CData userdata", .{ .lua_type = vm.typeOf(PTR) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiPtraddMissingArgs, "ptr_add expects a pointer cdata and an integer offset", .{});
+        if (!CData.is(vm, PTR)) report.lua.err(vm, error.FfiPtraddExpectedCData, "ptr_add first argument expects a CData userdata", .{ .lua_type = vm.typeOf(PTR) });
 
-        const cd = vm.toUserdata(CData, PTR) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.ptr_add", .{});
-        if (cd.ctype.inner != .pointer) log.lua.err(vm, error.FfiPtraddNotPointer, "ptr_add expects a pointer cdata", .{ .type = @tagName(cd.ctype.inner) });
+        const cd = vm.toUserdata(CData, PTR) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.ptr_add", .{});
+        if (cd.ctype.inner != .pointer) report.lua.err(vm, error.FfiPtraddNotPointer, "ptr_add expects a pointer cdata", .{ .type = @tagName(cd.ctype.inner) });
 
         const esize = self.pointerElementSize(vm, cd.ctype);
         const addr = self.pointerAddressFromCData(vm, cd);
@@ -7135,14 +7349,14 @@ const Ffi = struct {
 
     // ffi.ptr_sub(ptr_cd, n) -> ptr_cd - n  (scaled by element size)
     // Note: pointer - pointer is ffi.ptr_diff, not this function.
-    pub fn ptr_sub(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn ptrSub(self: *@This(), vm: *zlua.Lua) i32 {
         const PTR = 1;
         const OFF = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiPtrsubMissingArgs, "ptr_sub expects a pointer cdata and an integer offset", .{});
-        if (!CData.is(vm, PTR)) log.lua.err(vm, error.FfiPtrsubExpectedCData, "ptr_sub first argument expects a CData userdata", .{ .lua_type = vm.typeOf(PTR) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiPtrsubMissingArgs, "ptr_sub expects a pointer cdata and an integer offset", .{});
+        if (!CData.is(vm, PTR)) report.lua.err(vm, error.FfiPtrsubExpectedCData, "ptr_sub first argument expects a CData userdata", .{ .lua_type = vm.typeOf(PTR) });
 
-        const cd = vm.toUserdata(CData, PTR) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.ptr_sub", .{});
-        if (cd.ctype.inner != .pointer) log.lua.err(vm, error.FfiPtrsubNotPointer, "ptr_sub expects a pointer cdata", .{ .type = @tagName(cd.ctype.inner) });
+        const cd = vm.toUserdata(CData, PTR) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.ptr_sub", .{});
+        if (cd.ctype.inner != .pointer) report.lua.err(vm, error.FfiPtrsubNotPointer, "ptr_sub expects a pointer cdata", .{ .type = @tagName(cd.ctype.inner) });
 
         const esize = self.pointerElementSize(vm, cd.ctype);
         const addr = self.pointerAddressFromCData(vm, cd);
@@ -7155,18 +7369,18 @@ const Ffi = struct {
     }
 
     // ffi.ptr_diff(ptr_a, ptr_b) -> (a - b) / element_size  as a Lua integer
-    pub fn ptr_diff(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn ptrDiff(self: *@This(), vm: *zlua.Lua) i32 {
         const A = 1;
         const B = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiPtrdiffMissingArgs, "ptr_diff expects two pointer cdata arguments", .{});
-        if (!CData.is(vm, A)) log.lua.err(vm, error.FfiPtrdiffExpectedCData, "ptr_diff first argument expects a CData userdata", .{ .lua_type = vm.typeOf(A) });
-        if (!CData.is(vm, B)) log.lua.err(vm, error.FfiPtrdiffExpectedCData, "ptr_diff second argument expects a CData userdata", .{ .lua_type = vm.typeOf(B) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiPtrdiffMissingArgs, "ptr_diff expects two pointer cdata arguments", .{});
+        if (!CData.is(vm, A)) report.lua.err(vm, error.FfiPtrdiffExpectedCData, "ptr_diff first argument expects a CData userdata", .{ .lua_type = vm.typeOf(A) });
+        if (!CData.is(vm, B)) report.lua.err(vm, error.FfiPtrdiffExpectedCData, "ptr_diff second argument expects a CData userdata", .{ .lua_type = vm.typeOf(B) });
 
-        const cda = vm.toUserdata(CData, A) catch |err| log.fatal(err, "Occured when getting first CData for ffi.ptr_diff", .{});
-        const cdb = vm.toUserdata(CData, B) catch |err| log.fatal(err, "Occured when getting second CData for ffi.ptr_diff", .{});
-        if (cda.ctype.inner != .pointer) log.lua.err(vm, error.FfiPtrdiffNotPointer, "ptr_diff expects pointer cdata", .{ .type = @tagName(cda.ctype.inner) });
-        if (cdb.ctype.inner != .pointer) log.lua.err(vm, error.FfiPtrdiffNotPointer, "ptr_diff expects pointer cdata", .{ .type = @tagName(cdb.ctype.inner) });
-        if (!self.pointerTypesCompatible(cda.ctype, cdb.ctype)) log.lua.err(vm, error.FfiPtrdiffIncompatibleTypes, "ptr_diff requires compatible pointer types (same pointee or void*)", .{});
+        const cda = vm.toUserdata(CData, A) catch |err| report.fatal(err, "Occured when getting first CData for ffi.ptr_diff", .{});
+        const cdb = vm.toUserdata(CData, B) catch |err| report.fatal(err, "Occured when getting second CData for ffi.ptr_diff", .{});
+        if (cda.ctype.inner != .pointer) report.lua.err(vm, error.FfiPtrdiffNotPointer, "ptr_diff expects pointer cdata", .{ .type = @tagName(cda.ctype.inner) });
+        if (cdb.ctype.inner != .pointer) report.lua.err(vm, error.FfiPtrdiffNotPointer, "ptr_diff expects pointer cdata", .{ .type = @tagName(cdb.ctype.inner) });
+        if (!self.pointerTypesCompatible(cda.ctype, cdb.ctype)) report.lua.err(vm, error.FfiPtrdiffIncompatibleTypes, "ptr_diff requires compatible pointer types (same pointee or void*)", .{});
 
         // Use element size of the left operand (void* => 1).
         const esize = self.pointerElementSize(vm, cda.ctype);
@@ -7179,17 +7393,17 @@ const Ffi = struct {
     }
 
     // ffi.ptr_eq(ptr_a, ptr_b) -> boolean (address equality; compatible types required)
-    pub fn ptr_eq(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn ptrEq(self: *@This(), vm: *zlua.Lua) i32 {
         const A = 1;
         const B = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiPtreqMissingArgs, "ptr_eq expects two pointer cdata arguments", .{});
-        if (!CData.is(vm, A)) log.lua.err(vm, error.FfiPtreqExpectedCData, "ptr_eq first argument expects a CData userdata", .{ .lua_type = vm.typeOf(A) });
-        if (!CData.is(vm, B)) log.lua.err(vm, error.FfiPtreqExpectedCData, "ptr_eq second argument expects a CData userdata", .{ .lua_type = vm.typeOf(B) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiPtreqMissingArgs, "ptr_eq expects two pointer cdata arguments", .{});
+        if (!CData.is(vm, A)) report.lua.err(vm, error.FfiPtreqExpectedCData, "ptr_eq first argument expects a CData userdata", .{ .lua_type = vm.typeOf(A) });
+        if (!CData.is(vm, B)) report.lua.err(vm, error.FfiPtreqExpectedCData, "ptr_eq second argument expects a CData userdata", .{ .lua_type = vm.typeOf(B) });
 
-        const cda = vm.toUserdata(CData, A) catch |err| log.fatal(err, "Occured when getting first CData for ffi.ptr_eq", .{});
-        const cdb = vm.toUserdata(CData, B) catch |err| log.fatal(err, "Occured when getting second CData for ffi.ptr_eq", .{});
-        if (cda.ctype.inner != .pointer and cda.ctype.inner != .null) log.lua.err(vm, error.FfiPtreqNotPointer, "ptr_eq expects pointer cdata", .{ .type = @tagName(cda.ctype.inner) });
-        if (cdb.ctype.inner != .pointer and cdb.ctype.inner != .null) log.lua.err(vm, error.FfiPtreqNotPointer, "ptr_eq expects pointer cdata", .{ .type = @tagName(cdb.ctype.inner) });
+        const cda = vm.toUserdata(CData, A) catch |err| report.fatal(err, "Occured when getting first CData for ffi.ptr_eq", .{});
+        const cdb = vm.toUserdata(CData, B) catch |err| report.fatal(err, "Occured when getting second CData for ffi.ptr_eq", .{});
+        if (cda.ctype.inner != .pointer and cda.ctype.inner != .null) report.lua.err(vm, error.FfiPtreqNotPointer, "ptr_eq expects pointer cdata", .{ .type = @tagName(cda.ctype.inner) });
+        if (cdb.ctype.inner != .pointer and cdb.ctype.inner != .null) report.lua.err(vm, error.FfiPtreqNotPointer, "ptr_eq expects pointer cdata", .{ .type = @tagName(cdb.ctype.inner) });
         // Equality is defined for any two pointer values (including null); only
         // refuse clearly non-pointer kinds. Compatibility is not required for ==.
         const addra = self.pointerAddressFromCData(vm, cda);
@@ -7199,18 +7413,18 @@ const Ffi = struct {
     }
 
     // ffi.ptr_lt(ptr_a, ptr_b) -> boolean (address order; compatible types required)
-    pub fn ptr_lt(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn ptrLt(self: *@This(), vm: *zlua.Lua) i32 {
         const A = 1;
         const B = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiPtrltMissingArgs, "ptr_lt expects two pointer cdata arguments", .{});
-        if (!CData.is(vm, A)) log.lua.err(vm, error.FfiPtrltExpectedCData, "ptr_lt first argument expects a CData userdata", .{ .lua_type = vm.typeOf(A) });
-        if (!CData.is(vm, B)) log.lua.err(vm, error.FfiPtrltExpectedCData, "ptr_lt second argument expects a CData userdata", .{ .lua_type = vm.typeOf(B) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiPtrltMissingArgs, "ptr_lt expects two pointer cdata arguments", .{});
+        if (!CData.is(vm, A)) report.lua.err(vm, error.FfiPtrltExpectedCData, "ptr_lt first argument expects a CData userdata", .{ .lua_type = vm.typeOf(A) });
+        if (!CData.is(vm, B)) report.lua.err(vm, error.FfiPtrltExpectedCData, "ptr_lt second argument expects a CData userdata", .{ .lua_type = vm.typeOf(B) });
 
-        const cda = vm.toUserdata(CData, A) catch |err| log.fatal(err, "Occured when getting first CData for ffi.ptr_lt", .{});
-        const cdb = vm.toUserdata(CData, B) catch |err| log.fatal(err, "Occured when getting second CData for ffi.ptr_lt", .{});
-        if (cda.ctype.inner != .pointer) log.lua.err(vm, error.FfiPtrltNotPointer, "ptr_lt expects pointer cdata", .{ .type = @tagName(cda.ctype.inner) });
-        if (cdb.ctype.inner != .pointer) log.lua.err(vm, error.FfiPtrltNotPointer, "ptr_lt expects pointer cdata", .{ .type = @tagName(cdb.ctype.inner) });
-        if (!self.pointerTypesCompatible(cda.ctype, cdb.ctype)) log.lua.err(vm, error.FfiPtrltIncompatibleTypes, "ptr_lt requires compatible pointer types (same pointee or void*)", .{});
+        const cda = vm.toUserdata(CData, A) catch |err| report.fatal(err, "Occured when getting first CData for ffi.ptr_lt", .{});
+        const cdb = vm.toUserdata(CData, B) catch |err| report.fatal(err, "Occured when getting second CData for ffi.ptr_lt", .{});
+        if (cda.ctype.inner != .pointer) report.lua.err(vm, error.FfiPtrltNotPointer, "ptr_lt expects pointer cdata", .{ .type = @tagName(cda.ctype.inner) });
+        if (cdb.ctype.inner != .pointer) report.lua.err(vm, error.FfiPtrltNotPointer, "ptr_lt expects pointer cdata", .{ .type = @tagName(cdb.ctype.inner) });
+        if (!self.pointerTypesCompatible(cda.ctype, cdb.ctype)) report.lua.err(vm, error.FfiPtrltIncompatibleTypes, "ptr_lt requires compatible pointer types (same pointee or void*)", .{});
         const addra = self.pointerAddressFromCData(vm, cda);
         const addrb = self.pointerAddressFromCData(vm, cdb);
         vm.pushBoolean(addra < addrb);
@@ -7218,135 +7432,139 @@ const Ffi = struct {
     }
 
     // ffi.ptr_le(ptr_a, ptr_b) -> boolean
-    pub fn ptr_le(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn ptrLe(self: *@This(), vm: *zlua.Lua) i32 {
         const A = 1;
         const B = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiPtrleMissingArgs, "ptr_le expects two pointer cdata arguments", .{});
-        if (!CData.is(vm, A)) log.lua.err(vm, error.FfiPtrleExpectedCData, "ptr_le first argument expects a CData userdata", .{ .lua_type = vm.typeOf(A) });
-        if (!CData.is(vm, B)) log.lua.err(vm, error.FfiPtrleExpectedCData, "ptr_le second argument expects a CData userdata", .{ .lua_type = vm.typeOf(B) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiPtrleMissingArgs, "ptr_le expects two pointer cdata arguments", .{});
+        if (!CData.is(vm, A)) report.lua.err(vm, error.FfiPtrleExpectedCData, "ptr_le first argument expects a CData userdata", .{ .lua_type = vm.typeOf(A) });
+        if (!CData.is(vm, B)) report.lua.err(vm, error.FfiPtrleExpectedCData, "ptr_le second argument expects a CData userdata", .{ .lua_type = vm.typeOf(B) });
 
-        const cda = vm.toUserdata(CData, A) catch |err| log.fatal(err, "Occured when getting first CData for ffi.ptr_le", .{});
-        const cdb = vm.toUserdata(CData, B) catch |err| log.fatal(err, "Occured when getting second CData for ffi.ptr_le", .{});
-        if (cda.ctype.inner != .pointer) log.lua.err(vm, error.FfiPtrleNotPointer, "ptr_le expects pointer cdata", .{ .type = @tagName(cda.ctype.inner) });
-        if (cdb.ctype.inner != .pointer) log.lua.err(vm, error.FfiPtrleNotPointer, "ptr_le expects pointer cdata", .{ .type = @tagName(cdb.ctype.inner) });
-        if (!self.pointerTypesCompatible(cda.ctype, cdb.ctype)) log.lua.err(vm, error.FfiPtrleIncompatibleTypes, "ptr_le requires compatible pointer types (same pointee or void*)", .{});
+        const cda = vm.toUserdata(CData, A) catch |err| report.fatal(err, "Occured when getting first CData for ffi.ptr_le", .{});
+        const cdb = vm.toUserdata(CData, B) catch |err| report.fatal(err, "Occured when getting second CData for ffi.ptr_le", .{});
+        if (cda.ctype.inner != .pointer) report.lua.err(vm, error.FfiPtrleNotPointer, "ptr_le expects pointer cdata", .{ .type = @tagName(cda.ctype.inner) });
+        if (cdb.ctype.inner != .pointer) report.lua.err(vm, error.FfiPtrleNotPointer, "ptr_le expects pointer cdata", .{ .type = @tagName(cdb.ctype.inner) });
+        if (!self.pointerTypesCompatible(cda.ctype, cdb.ctype)) report.lua.err(vm, error.FfiPtrleIncompatibleTypes, "ptr_le requires compatible pointer types (same pointee or void*)", .{});
         const addra = self.pointerAddressFromCData(vm, cda);
         const addrb = self.pointerAddressFromCData(vm, cdb);
         vm.pushBoolean(addra <= addrb);
         return 1;
     }
 
-    pub fn ptr_deref(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn ptrDeref(self: @This(), vm: *zlua.Lua) i32 {
         const ARG = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiDerefMissingArg, "ffi.ptr_deref expects a CData argument", .{});
-        if (!CData.is(vm, ARG)) log.lua.err(vm, error.FfiDerefBadArg, "ffi.ptr_deref expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiDerefMissingArg, "ffi.ptr_deref expects a CData argument", .{});
+        if (!CData.is(vm, ARG)) report.lua.err(vm, error.FfiDerefBadArg, "ffi.ptr_deref expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
 
-        const cd = vm.toUserdata(CData, ARG) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.ptr_deref", .{});
+        const cd = vm.toUserdata(CData, ARG) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.ptr_deref", .{});
         // Only pointers may be dereferenced; arrays/vectors use ffi.arr_index.
-        if (cd.ctype.inner != .pointer) log.lua.err(vm, error.FfiDerefNotPointer, "ffi.ptr_deref expects a pointer cdata", .{ .type = @tagName(cd.ctype.inner) });
+        if (cd.ctype.inner != .pointer) report.lua.err(vm, error.FfiDerefNotPointer, "ffi.ptr_deref expects a pointer cdata", .{ .type = @tagName(cd.ctype.inner) });
         const child = self.cdataItem(vm, cd, 0);
         child.push(vm);
         return 1;
     }
 
     // ffi.number_from_int(cd) -> Lua number/integer from scalar int/bool CData
-    pub fn number_from_int(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn numberFromInt(self: *@This(), vm: *zlua.Lua) i32 {
         const ARG = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiNumberFromIntMissingArg, "ffi.number_from_int expects a CData argument", .{});
-        if (!CData.is(vm, ARG)) log.lua.err(vm, error.FfiNumberFromIntBadArg, "ffi.number_from_int expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiNumberFromIntMissingArg, "ffi.number_from_int expects a CData argument", .{});
+        if (!CData.is(vm, ARG)) report.lua.err(vm, error.FfiNumberFromIntBadArg, "ffi.number_from_int expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
 
-        const cd = vm.toUserdata(CData, ARG) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.number_from_int", .{});
+        const cd = vm.toUserdata(CData, ARG) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.number_from_int", .{});
         const ptr: [*]u8 = @ptrCast(@constCast(cd.value));
+        const arena_allocator = self.arena.allocator();
         switch (cd.ctype.inner) {
             .int => |*i| {
                 var storage: Storage = undefined;
                 CData.unwrapIntegerCase(vm, i, &storage, ptr);
-                luaFromC(self.arena, vm, cd.ctype, &storage);
+                luaFromC(arena_allocator, vm, cd.ctype, &storage);
             },
             .bool => vm.pushInteger(if (@as(*const u8, @ptrCast(ptr)).* != 0) @as(i64, 1) else 0),
-            else => log.lua.err(vm, error.FfiNumberFromIntBadType, "ffi.number_from_int expects a scalar int/bool CData", .{ .type = @tagName(cd.ctype.inner) }),
+            else => report.lua.err(vm, error.FfiNumberFromIntBadType, "ffi.number_from_int expects a scalar int/bool CData", .{ .type = @tagName(cd.ctype.inner) }),
         }
         return 1;
     }
 
     // ffi.number_from_float(cd) -> Lua number from scalar float CData
-    pub fn number_from_float(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn numberFromFloat(self: *@This(), vm: *zlua.Lua) i32 {
         const ARG = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiNumberFromFloatMissingArg, "ffi.number_from_float expects a CData argument", .{});
-        if (!CData.is(vm, ARG)) log.lua.err(vm, error.FfiNumberFromFloatBadArg, "ffi.number_from_float expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiNumberFromFloatMissingArg, "ffi.number_from_float expects a CData argument", .{});
+        if (!CData.is(vm, ARG)) report.lua.err(vm, error.FfiNumberFromFloatBadArg, "ffi.number_from_float expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
 
-        const cd = vm.toUserdata(CData, ARG) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.number_from_float", .{});
+        const cd = vm.toUserdata(CData, ARG) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.number_from_float", .{});
+        const arena_allocator = self.arena.allocator();
         switch (cd.ctype.inner) {
-            .float => cd.unwrap(self.arena, vm),
-            else => log.lua.err(vm, error.FfiNumberFromFloatBadType, "ffi.number_from_float expects a scalar float CData", .{ .type = @tagName(cd.ctype.inner) }),
+            .float => cd.unwrap(arena_allocator, vm),
+            else => report.lua.err(vm, error.FfiNumberFromFloatBadType, "ffi.number_from_float expects a scalar float CData", .{ .type = @tagName(cd.ctype.inner) }),
         }
         return 1;
     }
 
     // ffi.bool_from_int(cd) -> Lua boolean from scalar int(0/1) or bool CData
-    pub fn bool_from_int(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn boolFromInt(self: @This(), vm: *zlua.Lua) i32 {
         _ = self;
         const ARG = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiBoolFromIntMissingArg, "ffi.bool_from_int expects a CData argument", .{});
-        if (!CData.is(vm, ARG)) log.lua.err(vm, error.FfiBoolFromIntBadArg, "ffi.bool_from_int expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiBoolFromIntMissingArg, "ffi.bool_from_int expects a CData argument", .{});
+        if (!CData.is(vm, ARG)) report.lua.err(vm, error.FfiBoolFromIntBadArg, "ffi.bool_from_int expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
 
-        const cd = vm.toUserdata(CData, ARG) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.bool_from_int", .{});
+        const cd = vm.toUserdata(CData, ARG) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.bool_from_int", .{});
         const ptr: [*]const u8 = @ptrCast(cd.value);
         switch (cd.ctype.inner) {
             .bool => vm.pushBoolean(ptr[0] != 0),
             .int => |i| {
-                const n = readCDataInteger(cd, i) catch |err| log.fatal(err, "Occured when reading integer for ffi.bool_from_int", .{});
-                if (n != 0 and n != 1) log.lua.err(vm, error.FfiBoolFromIntNotZeroOne, "ffi.bool_from_int expects integer CData holding 0 or 1", .{ .value = n });
+                const n = readCDataInteger(cd, i) catch |err| report.fatal(err, "Occured when reading integer for ffi.bool_from_int", .{});
+                if (n != 0 and n != 1) report.lua.err(vm, error.FfiBoolFromIntNotZeroOne, "ffi.bool_from_int expects integer CData holding 0 or 1", .{ .value = n });
                 vm.pushBoolean(n != 0);
             },
-            else => log.lua.err(vm, error.FfiBoolFromIntBadType, "ffi.bool_from_int expects a scalar int/bool CData", .{ .type = @tagName(cd.ctype.inner) }),
+            else => report.lua.err(vm, error.FfiBoolFromIntBadType, "ffi.bool_from_int expects a scalar int/bool CData", .{ .type = @tagName(cd.ctype.inner) }),
         }
         return 1;
     }
 
     // ffi.bool_from_float(cd) -> Lua boolean from scalar float CData that is exactly 0.0 or 1.0
-    pub fn bool_from_float(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn boolFromFloat(self: @This(), vm: *zlua.Lua) i32 {
         _ = self;
         const ARG = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiBoolFromFloatMissingArg, "ffi.bool_from_float expects a CData argument", .{});
-        if (!CData.is(vm, ARG)) log.lua.err(vm, error.FfiBoolFromFloatBadArg, "ffi.bool_from_float expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiBoolFromFloatMissingArg, "ffi.bool_from_float expects a CData argument", .{});
+        if (!CData.is(vm, ARG)) report.lua.err(vm, error.FfiBoolFromFloatBadArg, "ffi.bool_from_float expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
 
-        const cd = vm.toUserdata(CData, ARG) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.bool_from_float", .{});
+        const cd = vm.toUserdata(CData, ARG) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.bool_from_float", .{});
         const ptr: [*]const u8 = @ptrCast(cd.value);
         const fval: f64 = switch (cd.ctype.inner) {
             .float => |f| switch (f) {
                 .float => @as(f64, @as(*align(1) const f32, @ptrCast(ptr)).*),
                 .double => @as(*align(1) const f64, @ptrCast(ptr)).*,
                 .long_double => @floatCast(@as(*align(1) const c_longdouble, @ptrCast(ptr)).*),
-                else => log.lua.err(vm, error.FfiBoolFromFloatUnsupported, "Unsupported float element type for ffi.bool_from_float", .{}),
+                else => report.lua.err(vm, error.FfiBoolFromFloatUnsupported, "Unsupported float element type for ffi.bool_from_float", .{}),
             },
-            else => log.lua.err(vm, error.FfiBoolFromFloatBadType, "ffi.bool_from_float expects a scalar float CData", .{ .type = @tagName(cd.ctype.inner) }),
+            else => report.lua.err(vm, error.FfiBoolFromFloatBadType, "ffi.bool_from_float expects a scalar float CData", .{ .type = @tagName(cd.ctype.inner) }),
         };
-        if (fval != 0.0 and fval != 1.0) log.lua.err(vm, error.FfiBoolFromFloatNotZeroOne, "ffi.bool_from_float expects float CData holding exactly 0.0 or 1.0", .{ .value = fval });
+        if (fval != 0.0 and fval != 1.0) report.lua.err(vm, error.FfiBoolFromFloatNotZeroOne, "ffi.bool_from_float expects float CData holding exactly 0.0 or 1.0", .{ .value = fval });
         vm.pushBoolean(fval != 0.0);
         return 1;
     }
 
     // ffi.nil_from_nullptr(cd) -> Lua nil from a null pointer CData
-    pub fn nil_from_nullptr(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn nilFromNullptr(self: *@This(), vm: *zlua.Lua) i32 {
         const ARG = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiNilFromNullptrMissingArg, "ffi.nil_from_nullptr expects a CData argument", .{});
-        if (!CData.is(vm, ARG)) log.lua.err(vm, error.FfiNilFromNullptrBadArg, "ffi.nil_from_nullptr expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiNilFromNullptrMissingArg, "ffi.nil_from_nullptr expects a CData argument", .{});
+        if (!CData.is(vm, ARG)) report.lua.err(vm, error.FfiNilFromNullptrBadArg, "ffi.nil_from_nullptr expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
 
-        const cd = vm.toUserdata(CData, ARG) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.nil_from_nullptr", .{});
+        const cd = vm.toUserdata(CData, ARG) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.nil_from_nullptr", .{});
+        const arena_allocator = self.arena.allocator();
         switch (cd.ctype.inner) {
             // CData.unwrap already rejects non-null pointers and pushes nil for null.
-            .pointer, .null => cd.unwrap(self.arena, vm),
-            else => log.lua.err(vm, error.FfiNilFromNullptrBadType, "ffi.nil_from_nullptr expects a pointer or null CData", .{ .type = @tagName(cd.ctype.inner) }),
+            .pointer, .null => cd.unwrap(arena_allocator, vm),
+            else => report.lua.err(vm, error.FfiNilFromNullptrBadType, "ffi.nil_from_nullptr expects a pointer or null CData", .{ .type = @tagName(cd.ctype.inner) }),
         }
         return 1;
     }
 
     // Recursively push a Lua value (scalar via unwrap, or table for aggregates)
     // that mirrors the contents of `cd`. Used by the tablefrom* family.
-    fn pushLuaFromCData(self: @This(), vm: *zlua.Lua, cd: *const CData) void {
+    fn pushLuaFromCData(self: *@This(), vm: *zlua.Lua, cd: *const CData) void {
+        const arena_allocator = self.arena.allocator();
         switch (cd.ctype.inner) {
-            .int, .float, .bool, .@"enum", .pointer, .null => cd.unwrap(self.arena, vm),
+            .int, .float, .bool, .@"enum", .pointer, .null => cd.unwrap(arena_allocator, vm),
             .@"struct", .@"union" => |rec| {
                 vm.newTable();
                 for (rec.fields) |field| {
@@ -7384,20 +7602,21 @@ const Ffi = struct {
     }
 
     // Allocate a struct CData and initialise it from a Lua table.
-    pub fn struct_from_table(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn structFromTable(self: *@This(), vm: *zlua.Lua) i32 {
         const CTYPE = 1;
         const TBL = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiStructFromTableMissingArgs, "struct_from_table expects a CType and a table", .{});
-        if (!CType.is(vm, CTYPE)) log.lua.err(vm, error.FfiStructFromTableBadCtype, "struct_from_table first argument expects a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
-        if (vm.typeOf(TBL) != .table) log.lua.err(vm, error.FfiStructFromTableBadTable, "struct_from_table second argument expects a table", .{ .lua_type = vm.typeOf(TBL) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiStructFromTableMissingArgs, "struct_from_table expects a CType and a table", .{});
+        if (!CType.is(vm, CTYPE)) report.lua.err(vm, error.FfiStructFromTableBadCtype, "struct_from_table first argument expects a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
+        if (vm.typeOf(TBL) != .table) report.lua.err(vm, error.FfiStructFromTableBadTable, "struct_from_table second argument expects a table", .{ .lua_type = vm.typeOf(TBL) });
 
-        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| log.fatal(err, "Occured when getting CType for struct_from_table", .{})).*;
-        if (ct.inner != .@"struct") log.lua.err(vm, error.FfiStructFromTableNotStruct, "struct_from_table requires a struct CType", .{ .type = @tagName(ct.inner) });
+        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| report.fatal(err, "Occured when getting CType for struct_from_table", .{})).*;
+        if (ct.inner != .@"struct") report.lua.err(vm, error.FfiStructFromTableNotStruct, "struct_from_table requires a struct CType", .{ .type = @tagName(ct.inner) });
 
         // Allocate zeroed storage.
         const alignment = ct.alignOf();
         const total: usize = if (ct.sizeOf() == 0) 1 else ct.sizeOf();
-        const mem = allocAligned(self.arena, alignment, total) catch |err| log.fatal(err, "Occured when allocating memory for struct_from_table", .{});
+        const arena_allocator = self.arena.allocator();
+        const mem = allocAligned(arena_allocator, alignment, total) catch |err| report.fatal(err, "Occured when allocating memory for struct_from_table", .{});
         @memset(mem, 0);
 
         var cd: CData = undefined;
@@ -7408,19 +7627,20 @@ const Ffi = struct {
     }
 
     // Allocate a union CData and initialise it from a Lua table.
-    pub fn union_from_table(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn unionFromTable(self: *@This(), vm: *zlua.Lua) i32 {
         const CTYPE = 1;
         const TBL = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiUnionFromTableMissingArgs, "union_from_table expects a CType and a table", .{});
-        if (!CType.is(vm, CTYPE)) log.lua.err(vm, error.FfiUnionFromTableBadCtype, "union_from_table first argument expects a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
-        if (vm.typeOf(TBL) != .table) log.lua.err(vm, error.FfiUnionFromTableBadTable, "union_from_table second argument expects a table", .{ .lua_type = vm.typeOf(TBL) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiUnionFromTableMissingArgs, "union_from_table expects a CType and a table", .{});
+        if (!CType.is(vm, CTYPE)) report.lua.err(vm, error.FfiUnionFromTableBadCtype, "union_from_table first argument expects a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
+        if (vm.typeOf(TBL) != .table) report.lua.err(vm, error.FfiUnionFromTableBadTable, "union_from_table second argument expects a table", .{ .lua_type = vm.typeOf(TBL) });
 
-        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| log.fatal(err, "Occured when getting CType for union_from_table", .{})).*;
-        if (ct.inner != .@"union") log.lua.err(vm, error.FfiUnionFromTableNotUnion, "union_from_table requires a union CType", .{ .type = @tagName(ct.inner) });
+        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| report.fatal(err, "Occured when getting CType for union_from_table", .{})).*;
+        if (ct.inner != .@"union") report.lua.err(vm, error.FfiUnionFromTableNotUnion, "union_from_table requires a union CType", .{ .type = @tagName(ct.inner) });
 
         const alignment = ct.alignOf();
         const total: usize = if (ct.sizeOf() == 0) 1 else ct.sizeOf();
-        const mem = allocAligned(self.arena, alignment, total) catch |err| log.fatal(err, "Occured when allocating memory for union_from_table", .{});
+        const arena_allocator = self.arena.allocator();
+        const mem = allocAligned(arena_allocator, alignment, total) catch |err| report.fatal(err, "Occured when allocating memory for union_from_table", .{});
         @memset(mem, 0);
 
         var cd: CData = undefined;
@@ -7432,15 +7652,15 @@ const Ffi = struct {
 
     // Allocate an array CData and initialise it from a Lua table.
     // For incomplete array types (T[]) the table length determines nelem.
-    pub fn arr_from_table(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn arrFromTable(self: *@This(), vm: *zlua.Lua) i32 {
         const CTYPE = 1;
         const TBL = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiArrayFromTableMissingArgs, "arr_from_table expects a CType and a table", .{});
-        if (!CType.is(vm, CTYPE)) log.lua.err(vm, error.FfiArrayFromTableBadCtype, "arr_from_table first argument expects a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
-        if (vm.typeOf(TBL) != .table) log.lua.err(vm, error.FfiArrayFromTableBadTable, "arr_from_table second argument expects a table", .{ .lua_type = vm.typeOf(TBL) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiArrayFromTableMissingArgs, "arr_from_table expects a CType and a table", .{});
+        if (!CType.is(vm, CTYPE)) report.lua.err(vm, error.FfiArrayFromTableBadCtype, "arr_from_table first argument expects a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
+        if (vm.typeOf(TBL) != .table) report.lua.err(vm, error.FfiArrayFromTableBadTable, "arr_from_table second argument expects a table", .{ .lua_type = vm.typeOf(TBL) });
 
-        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| log.fatal(err, "Occured when getting CType for arr_from_table", .{})).*;
-        if (ct.inner != .array) log.lua.err(vm, error.FfiArrayFromTableNotArray, "arr_from_table requires an array CType", .{ .type = @tagName(ct.inner) });
+        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| report.fatal(err, "Occured when getting CType for arr_from_table", .{})).*;
+        if (ct.inner != .array) report.lua.err(vm, error.FfiArrayFromTableNotArray, "arr_from_table requires an array CType", .{ .type = @tagName(ct.inner) });
 
         const is_vla = ct.inner.array.len == 0;
         var nelem: u64 = ct.inner.array.len;
@@ -7459,11 +7679,12 @@ const Ffi = struct {
 
         const elem_ct = ct.inner.array.item;
         const elem_sz = elem_ct.sizeOf();
-        if (elem_sz == 0) log.lua.err(vm, error.FfiCdataVlaIncompleteElement, "cannot allocate incomplete array of incomplete element type", .{});
+        if (elem_sz == 0) report.lua.err(vm, error.FfiCdataVlaIncompleteElement, "cannot allocate incomplete array of incomplete element type", .{});
         const total: usize = elem_sz *% @as(usize, @intCast(nelem));
         const alloc_size: usize = if (total == 0) 1 else total;
         const alignment = ct.alignOf();
-        const mem = allocAligned(self.arena, alignment, alloc_size) catch |err| log.fatal(err, "Occured when allocating memory for arr_from_table", .{});
+        const arena_allocator = self.arena.allocator();
+        const mem = allocAligned(arena_allocator, alignment, alloc_size) catch |err| report.fatal(err, "Occured when allocating memory for arr_from_table", .{});
         @memset(mem, 0);
 
         var cd: CData = undefined;
@@ -7475,20 +7696,21 @@ const Ffi = struct {
     }
 
     // Allocate a vector CData and initialise it from a Lua table.
-    pub fn vec_from_table(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn vecFromTable(self: *@This(), vm: *zlua.Lua) i32 {
         const CTYPE = 1;
         const TBL = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiVecFromTableMissingArgs, "vec_from_table expects a CType and a table", .{});
-        if (!CType.is(vm, CTYPE)) log.lua.err(vm, error.FfiVecFromTableBadCtype, "vec_from_table first argument expects a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
-        if (vm.typeOf(TBL) != .table) log.lua.err(vm, error.FfiVecFromTableBadTable, "vec_from_table second argument expects a table", .{ .lua_type = vm.typeOf(TBL) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiVecFromTableMissingArgs, "vec_from_table expects a CType and a table", .{});
+        if (!CType.is(vm, CTYPE)) report.lua.err(vm, error.FfiVecFromTableBadCtype, "vec_from_table first argument expects a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
+        if (vm.typeOf(TBL) != .table) report.lua.err(vm, error.FfiVecFromTableBadTable, "vec_from_table second argument expects a table", .{ .lua_type = vm.typeOf(TBL) });
 
-        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| log.fatal(err, "Occured when getting CType for vec_from_table", .{})).*;
-        if (ct.inner != .vector) log.lua.err(vm, error.FfiVecFromTableNotVector, "vec_from_table requires a vector CType", .{ .type = @tagName(ct.inner) });
+        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| report.fatal(err, "Occured when getting CType for vec_from_table", .{})).*;
+        if (ct.inner != .vector) report.lua.err(vm, error.FfiVecFromTableNotVector, "vec_from_table requires a vector CType", .{ .type = @tagName(ct.inner) });
 
         const nelem = ct.inner.vector.len;
         const alignment = ct.alignOf();
         const total: usize = if (ct.sizeOf() == 0) 1 else ct.sizeOf();
-        const mem = allocAligned(self.arena, alignment, total) catch |err| log.fatal(err, "Occured when allocating memory for vec_from_table", .{});
+        const arena_allocator = self.arena.allocator();
+        const mem = allocAligned(arena_allocator, alignment, total) catch |err| report.fatal(err, "Occured when allocating memory for vec_from_table", .{});
         @memset(mem, 0);
 
         var cd: CData = undefined;
@@ -7499,52 +7721,52 @@ const Ffi = struct {
     }
 
     // Convert a struct CData into a Lua table of field name -> value.
-    pub fn table_from_struct(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn tableFromStruct(self: *@This(), vm: *zlua.Lua) i32 {
         const ARG = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiTableFromStructMissingArg, "table_from_struct expects a CData argument", .{});
-        if (!CData.is(vm, ARG)) log.lua.err(vm, error.FfiTableFromStructBadArg, "table_from_struct expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiTableFromStructMissingArg, "table_from_struct expects a CData argument", .{});
+        if (!CData.is(vm, ARG)) report.lua.err(vm, error.FfiTableFromStructBadArg, "table_from_struct expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
 
-        const cd = vm.toUserdata(CData, ARG) catch |err| log.fatal(err, "Occured when getting CData for table_from_struct", .{});
-        if (cd.ctype.inner != .@"struct") log.lua.err(vm, error.FfiTableFromStructNotStruct, "table_from_struct requires a struct CData", .{ .type = @tagName(cd.ctype.inner) });
+        const cd = vm.toUserdata(CData, ARG) catch |err| report.fatal(err, "Occured when getting CData for table_from_struct", .{});
+        if (cd.ctype.inner != .@"struct") report.lua.err(vm, error.FfiTableFromStructNotStruct, "table_from_struct requires a struct CData", .{ .type = @tagName(cd.ctype.inner) });
 
         self.pushLuaFromCData(vm, cd);
         return 1;
     }
 
     // Convert a union CData into a Lua table (only the first / active member is exported).
-    pub fn table_from_union(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn tableFromUnion(self: *@This(), vm: *zlua.Lua) i32 {
         const ARG = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiTableFromUnionMissingArg, "table_from_union expects a CData argument", .{});
-        if (!CData.is(vm, ARG)) log.lua.err(vm, error.FfiTableFromUnionBadArg, "table_from_union expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiTableFromUnionMissingArg, "table_from_union expects a CData argument", .{});
+        if (!CData.is(vm, ARG)) report.lua.err(vm, error.FfiTableFromUnionBadArg, "table_from_union expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
 
-        const cd = vm.toUserdata(CData, ARG) catch |err| log.fatal(err, "Occured when getting CData for table_from_union", .{});
-        if (cd.ctype.inner != .@"union") log.lua.err(vm, error.FfiTableFromUnionNotUnion, "table_from_union requires a union CData", .{ .type = @tagName(cd.ctype.inner) });
+        const cd = vm.toUserdata(CData, ARG) catch |err| report.fatal(err, "Occured when getting CData for table_from_union", .{});
+        if (cd.ctype.inner != .@"union") report.lua.err(vm, error.FfiTableFromUnionNotUnion, "table_from_union requires a union CData", .{ .type = @tagName(cd.ctype.inner) });
 
         self.pushLuaFromCData(vm, cd);
         return 1;
     }
 
     // Convert an array CData into a Lua table (0-based integer keys).
-    pub fn table_from_arr(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn tableFromArr(self: *@This(), vm: *zlua.Lua) i32 {
         const ARG = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiTableFromArrayMissingArg, "table_from_arr expects a CData argument", .{});
-        if (!CData.is(vm, ARG)) log.lua.err(vm, error.FfiTableFromArrayBadArg, "table_from_arr expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiTableFromArrayMissingArg, "table_from_arr expects a CData argument", .{});
+        if (!CData.is(vm, ARG)) report.lua.err(vm, error.FfiTableFromArrayBadArg, "table_from_arr expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
 
-        const cd = vm.toUserdata(CData, ARG) catch |err| log.fatal(err, "Occured when getting CData for table_from_arr", .{});
-        if (cd.ctype.inner != .array) log.lua.err(vm, error.FfiTableFromArrayNotArray, "table_from_arr requires an array CData", .{ .type = @tagName(cd.ctype.inner) });
+        const cd = vm.toUserdata(CData, ARG) catch |err| report.fatal(err, "Occured when getting CData for table_from_arr", .{});
+        if (cd.ctype.inner != .array) report.lua.err(vm, error.FfiTableFromArrayNotArray, "table_from_arr requires an array CData", .{ .type = @tagName(cd.ctype.inner) });
 
         self.pushLuaFromCData(vm, cd);
         return 1;
     }
 
     // Convert a vector CData into a Lua table (0-based integer keys).
-    pub fn table_from_vec(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn tableFromVec(self: *@This(), vm: *zlua.Lua) i32 {
         const ARG = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiTableFromVecMissingArg, "table_from_vec expects a CData argument", .{});
-        if (!CData.is(vm, ARG)) log.lua.err(vm, error.FfiTableFromVecBadArg, "table_from_vec expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiTableFromVecMissingArg, "table_from_vec expects a CData argument", .{});
+        if (!CData.is(vm, ARG)) report.lua.err(vm, error.FfiTableFromVecBadArg, "table_from_vec expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
 
-        const cd = vm.toUserdata(CData, ARG) catch |err| log.fatal(err, "Occured when getting CData for table_from_vec", .{});
-        if (cd.ctype.inner != .vector) log.lua.err(vm, error.FfiTableFromVecNotVector, "table_from_vec requires a vector CData", .{ .type = @tagName(cd.ctype.inner) });
+        const cd = vm.toUserdata(CData, ARG) catch |err| report.fatal(err, "Occured when getting CData for table_from_vec", .{});
+        if (cd.ctype.inner != .vector) report.lua.err(vm, error.FfiTableFromVecNotVector, "table_from_vec requires a vector CData", .{ .type = @tagName(cd.ctype.inner) });
 
         self.pushLuaFromCData(vm, cd);
         return 1;
@@ -7552,22 +7774,23 @@ const Ffi = struct {
 
     // Allocate a fixed array CData and set every element from a scalar CData
     // of the array's element type.  Returns the new CData.
-    pub fn arr_splat(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn arrSplat(self: *@This(), vm: *zlua.Lua) i32 {
         const CTYPE = 1;
         const VALUE = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiArrsplatMissingArgs, "ffi.arr_splat expects a CType and a scalar CData", .{});
-        if (vm.getTop() > 2) log.lua.err(vm, error.FfiArrsplatMissingArgs, "ffi.arr_splat accepts at most one scalar value", .{});
-        if (!CType.is(vm, CTYPE)) log.lua.err(vm, error.FfiArrsplatBadArg, "ffi.arr_splat first argument expects a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
-        if (!CData.is(vm, VALUE)) log.lua.err(vm, error.FfiArrsplatBadArg, "ffi.arr_splat second argument expects a scalar CData of the array element type", .{ .lua_type = vm.typeOf(VALUE) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiArrsplatMissingArgs, "ffi.arr_splat expects a CType and a scalar CData", .{});
+        if (vm.getTop() > 2) report.lua.err(vm, error.FfiArrsplatMissingArgs, "ffi.arr_splat accepts at most one scalar value", .{});
+        if (!CType.is(vm, CTYPE)) report.lua.err(vm, error.FfiArrsplatBadArg, "ffi.arr_splat first argument expects a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
+        if (!CData.is(vm, VALUE)) report.lua.err(vm, error.FfiArrsplatBadArg, "ffi.arr_splat second argument expects a scalar CData of the array element type", .{ .lua_type = vm.typeOf(VALUE) });
 
-        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.arr_splat", .{})).*;
-        if (ct.inner != .array) log.lua.err(vm, error.FfiArrsplatUnsupportedFfiType, "ffi.arr_splat expects an array CType", .{ .type = @tagName(ct.inner) });
+        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.arr_splat", .{})).*;
+        if (ct.inner != .array) report.lua.err(vm, error.FfiArrsplatUnsupportedFfiType, "ffi.arr_splat expects an array CType", .{ .type = @tagName(ct.inner) });
         const len = ct.inner.array.len;
-        if (len == 0) log.lua.err(vm, error.FfiArrsplatUnsupportedFfiType, "ffi.arr_splat requires a fixed non-zero array length", .{});
+        if (len == 0) report.lua.err(vm, error.FfiArrsplatUnsupportedFfiType, "ffi.arr_splat requires a fixed non-zero array length", .{});
         const sz = ct.sizeOf();
-        if (sz == 0) log.lua.err(vm, error.FfiArrsplatUnsupportedFfiType, "ffi.arr_splat requires a complete array type with non-zero size", .{});
+        if (sz == 0) report.lua.err(vm, error.FfiArrsplatUnsupportedFfiType, "ffi.arr_splat requires a complete array type with non-zero size", .{});
 
-        const mem = allocAligned(self.arena, ct.alignOf(), sz) catch |err| log.fatal(err, "Occured when allocating memory for ffi.arr_splat", .{});
+        const arena_allocator = self.arena.allocator();
+        const mem = allocAligned(arena_allocator, ct.alignOf(), sz) catch |err| report.fatal(err, "Occured when allocating memory for ffi.arr_splat", .{});
         @memset(mem, 0);
         var cd: CData = undefined;
         cd.init(ct, mem.ptr);
@@ -7583,22 +7806,23 @@ const Ffi = struct {
 
     // Allocate a vector CData and set every lane from a scalar CData of the
     // vector's element type.  Returns the new CData.
-    pub fn vec_splat(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn vecSplat(self: *@This(), vm: *zlua.Lua) i32 {
         const CTYPE = 1;
         const VALUE = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiVecsplatMissingArgs, "ffi.vec_splat expects a CType and a scalar CData", .{});
-        if (vm.getTop() > 2) log.lua.err(vm, error.FfiVecsplatMissingArgs, "ffi.vec_splat accepts at most one scalar value", .{});
-        if (!CType.is(vm, CTYPE)) log.lua.err(vm, error.FfiVecsplatBadArg, "ffi.vec_splat first argument expects a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
-        if (!CData.is(vm, VALUE)) log.lua.err(vm, error.FfiVecsplatBadArg, "ffi.vec_splat second argument expects a scalar CData of the vector element type", .{ .lua_type = vm.typeOf(VALUE) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiVecsplatMissingArgs, "ffi.vec_splat expects a CType and a scalar CData", .{});
+        if (vm.getTop() > 2) report.lua.err(vm, error.FfiVecsplatMissingArgs, "ffi.vec_splat accepts at most one scalar value", .{});
+        if (!CType.is(vm, CTYPE)) report.lua.err(vm, error.FfiVecsplatBadArg, "ffi.vec_splat first argument expects a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
+        if (!CData.is(vm, VALUE)) report.lua.err(vm, error.FfiVecsplatBadArg, "ffi.vec_splat second argument expects a scalar CData of the vector element type", .{ .lua_type = vm.typeOf(VALUE) });
 
-        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.vec_splat", .{})).*;
-        if (ct.inner != .vector) log.lua.err(vm, error.FfiVecsplatUnsupportedFfiType, "ffi.vec_splat expects a vector CType", .{ .type = @tagName(ct.inner) });
+        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.vec_splat", .{})).*;
+        if (ct.inner != .vector) report.lua.err(vm, error.FfiVecsplatUnsupportedFfiType, "ffi.vec_splat expects a vector CType", .{ .type = @tagName(ct.inner) });
         const len = ct.inner.vector.len;
-        if (len == 0) log.lua.err(vm, error.FfiVecsplatUnsupportedFfiType, "ffi.vec_splat requires a non-zero vector length", .{});
+        if (len == 0) report.lua.err(vm, error.FfiVecsplatUnsupportedFfiType, "ffi.vec_splat requires a non-zero vector length", .{});
         const sz = ct.sizeOf();
-        if (sz == 0) log.lua.err(vm, error.FfiVecsplatUnsupportedFfiType, "ffi.vec_splat requires a complete vector type with non-zero size", .{});
+        if (sz == 0) report.lua.err(vm, error.FfiVecsplatUnsupportedFfiType, "ffi.vec_splat requires a complete vector type with non-zero size", .{});
 
-        const mem = allocAligned(self.arena, ct.alignOf(), sz) catch |err| log.fatal(err, "Occured when allocating memory for ffi.vec_splat", .{});
+        const arena_allocator = self.arena.allocator();
+        const mem = allocAligned(arena_allocator, ct.alignOf(), sz) catch |err| report.fatal(err, "Occured when allocating memory for ffi.vec_splat", .{});
         @memset(mem, 0);
         var cd: CData = undefined;
         cd.init(ct, mem.ptr);
@@ -7614,23 +7838,24 @@ const Ffi = struct {
 
     // Allocate a struct CData and byte-fill its storage from a Lua number.
     // Returns the new CData.
-    pub fn struct_splat(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn structSplat(self: *@This(), vm: *zlua.Lua) i32 {
         const CTYPE = 1;
         const VALUE = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiStructsplatMissingArgs, "ffi.struct_splat expects a CType and a byte value", .{});
-        if (vm.getTop() > 2) log.lua.err(vm, error.FfiStructsplatMissingArgs, "ffi.struct_splat accepts at most one byte value", .{});
-        if (!CType.is(vm, CTYPE)) log.lua.err(vm, error.FfiStructsplatBadArg, "ffi.struct_splat first argument expects a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiStructsplatMissingArgs, "ffi.struct_splat expects a CType and a byte value", .{});
+        if (vm.getTop() > 2) report.lua.err(vm, error.FfiStructsplatMissingArgs, "ffi.struct_splat accepts at most one byte value", .{});
+        if (!CType.is(vm, CTYPE)) report.lua.err(vm, error.FfiStructsplatBadArg, "ffi.struct_splat first argument expects a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
 
-        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.struct_splat", .{})).*;
-        if (ct.inner != .@"struct") log.lua.err(vm, error.FfiStructsplatUnsupportedFfiType, "ffi.struct_splat expects a struct CType", .{ .type = @tagName(ct.inner) });
+        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.struct_splat", .{})).*;
+        if (ct.inner != .@"struct") report.lua.err(vm, error.FfiStructsplatUnsupportedFfiType, "ffi.struct_splat expects a struct CType", .{ .type = @tagName(ct.inner) });
         const sz = ct.sizeOf();
-        if (sz == 0) log.lua.err(vm, error.FfiStructsplatUnsupportedFfiType, "ffi.struct_splat requires a complete struct type with non-zero size", .{});
+        if (sz == 0) report.lua.err(vm, error.FfiStructsplatUnsupportedFfiType, "ffi.struct_splat requires a complete struct type with non-zero size", .{});
 
-        if (vm.typeOf(VALUE) != .number) log.lua.err(vm, error.FfiStructsplatBadArg, "ffi.struct_splat second argument expects a number (byte value)", .{ .lua_type = vm.typeOf(VALUE) });
-        const n = vm.toNumber(VALUE) catch |err| log.fatal(err, "Expected number value for ffi.struct_splat", .{});
+        if (vm.typeOf(VALUE) != .number) report.lua.err(vm, error.FfiStructsplatBadArg, "ffi.struct_splat second argument expects a number (byte value)", .{ .lua_type = vm.typeOf(VALUE) });
+        const n = vm.toNumber(VALUE) catch |err| report.fatal(err, "Expected number value for ffi.struct_splat", .{});
         const byte: u8 = @truncate(@as(u64, @bitCast(@as(i64, @intFromFloat(n)))));
 
-        const mem = allocAligned(self.arena, ct.alignOf(), sz) catch |err| log.fatal(err, "Occured when allocating memory for ffi.struct_splat", .{});
+        const arena_allocator = self.arena.allocator();
+        const mem = allocAligned(arena_allocator, ct.alignOf(), sz) catch |err| report.fatal(err, "Occured when allocating memory for ffi.struct_splat", .{});
         @memset(mem, byte);
         var cd: CData = undefined;
         cd.init(ct, mem.ptr);
@@ -7640,23 +7865,24 @@ const Ffi = struct {
 
     // Allocate a union CData and byte-fill its storage from a Lua number.
     // Returns the new CData.
-    pub fn union_splat(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn unionSplat(self: *@This(), vm: *zlua.Lua) i32 {
         const CTYPE = 1;
         const VALUE = 2;
-        if (vm.getTop() < 2) log.lua.err(vm, error.FfiUnionsplatMissingArgs, "ffi.union_splat expects a CType and a byte value", .{});
-        if (vm.getTop() > 2) log.lua.err(vm, error.FfiUnionsplatMissingArgs, "ffi.union_splat accepts at most one byte value", .{});
-        if (!CType.is(vm, CTYPE)) log.lua.err(vm, error.FfiUnionsplatBadArg, "ffi.union_splat first argument expects a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
+        if (vm.getTop() < 2) report.lua.err(vm, error.FfiUnionsplatMissingArgs, "ffi.union_splat expects a CType and a byte value", .{});
+        if (vm.getTop() > 2) report.lua.err(vm, error.FfiUnionsplatMissingArgs, "ffi.union_splat accepts at most one byte value", .{});
+        if (!CType.is(vm, CTYPE)) report.lua.err(vm, error.FfiUnionsplatBadArg, "ffi.union_splat first argument expects a CType userdata", .{ .lua_type = vm.typeOf(CTYPE) });
 
-        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| log.fatal(err, "Occured when getting CType userdata for ffi.union_splat", .{})).*;
-        if (ct.inner != .@"union") log.lua.err(vm, error.FfiUnionsplatUnsupportedFfiType, "ffi.union_splat expects a union CType", .{ .type = @tagName(ct.inner) });
+        const ct = (vm.toUserdata(*CType, CTYPE) catch |err| report.fatal(err, "Occured when getting CType userdata for ffi.union_splat", .{})).*;
+        if (ct.inner != .@"union") report.lua.err(vm, error.FfiUnionsplatUnsupportedFfiType, "ffi.union_splat expects a union CType", .{ .type = @tagName(ct.inner) });
         const sz = ct.sizeOf();
-        if (sz == 0) log.lua.err(vm, error.FfiUnionsplatUnsupportedFfiType, "ffi.union_splat requires a complete union type with non-zero size", .{});
+        if (sz == 0) report.lua.err(vm, error.FfiUnionsplatUnsupportedFfiType, "ffi.union_splat requires a complete union type with non-zero size", .{});
 
-        if (vm.typeOf(VALUE) != .number) log.lua.err(vm, error.FfiUnionsplatBadArg, "ffi.union_splat second argument expects a number (byte value)", .{ .lua_type = vm.typeOf(VALUE) });
-        const n = vm.toNumber(VALUE) catch |err| log.fatal(err, "Expected number value for ffi.union_splat", .{});
+        if (vm.typeOf(VALUE) != .number) report.lua.err(vm, error.FfiUnionsplatBadArg, "ffi.union_splat second argument expects a number (byte value)", .{ .lua_type = vm.typeOf(VALUE) });
+        const n = vm.toNumber(VALUE) catch |err| report.fatal(err, "Expected number value for ffi.union_splat", .{});
         const byte: u8 = @truncate(@as(u64, @bitCast(@as(i64, @intFromFloat(n)))));
 
-        const mem = allocAligned(self.arena, ct.alignOf(), sz) catch |err| log.fatal(err, "Occured when allocating memory for ffi.union_splat", .{});
+        const arena_allocator = self.arena.allocator();
+        const mem = allocAligned(arena_allocator, ct.alignOf(), sz) catch |err| report.fatal(err, "Occured when allocating memory for ffi.union_splat", .{});
         @memset(mem, byte);
         var cd: CData = undefined;
         cd.init(ct, mem.ptr);
@@ -7667,10 +7893,10 @@ const Ffi = struct {
     // True if param (Lua string) applies for the target ABI (LuaJIT-compatible set).
     pub fn abi(self: @This(), vm: *zlua.Lua) i32 {
         _ = self;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiAbiMissingArg, "ffi.abi expects a string parameter", .{});
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiAbiMissingArg, "ffi.abi expects a string parameter", .{});
         // Require an actual string; do not coerce numbers/bools via toString.
-        if (vm.typeOf(1) != .string) log.lua.err(vm, error.FfiAbiBadArg, "ffi.abi expects a string parameter", .{ .lua_type = vm.typeOf(1) });
-        const param = vm.toString(1) catch |err| log.lua.err(vm, error.FfiAbiBadArg, "ffi.abi expects a string parameter", .{ .err = @errorName(err) });
+        if (vm.typeOf(1) != .string) report.lua.err(vm, error.FfiAbiBadArg, "ffi.abi expects a string parameter", .{ .lua_type = vm.typeOf(1) });
+        const param = vm.toString(1) catch |err| report.lua.err(vm, error.FfiAbiBadArg, "ffi.abi expects a string parameter", .{ .err = @errorName(err) });
 
         // softfp/hardfp/fpu: approximate via target float ABI. Desktop arches default hardfp+fpu.
         const abi_name = @tagName(builtin.abi);
@@ -7706,18 +7932,18 @@ const Ffi = struct {
     // the exact type of the cdata (T(*)[N] for arrays, never T*).  Array-to-
     // element decay is not performed; use an explicit element-pointer helper
     // or ffi.ptr_cast(elem_ptr_t, ffi.address_of(arr)) when a T* is required.
-    pub fn address_of(self: *@This(), vm: *zlua.Lua) i32 {
+    pub fn addressOf(self: *@This(), vm: *zlua.Lua) i32 {
         const ARG = 1;
-        if (vm.getTop() < 1) log.lua.err(vm, error.FfiAddressofMissingArg, "address_of expects a CData argument", .{});
-        if (!CData.is(vm, ARG)) log.lua.err(vm, error.FfiAddressofBadArg, "address_of expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
+        if (vm.getTop() < 1) report.lua.err(vm, error.FfiAddressofMissingArg, "address_of expects a CData argument", .{});
+        if (!CData.is(vm, ARG)) report.lua.err(vm, error.FfiAddressofBadArg, "address_of expects a CData userdata", .{ .lua_type = vm.typeOf(ARG) });
 
-        const cd = vm.toUserdata(CData, ARG) catch |err| log.fatal(err, "Occured when getting CData userdata for ffi.address_of", .{});
+        const cd = vm.toUserdata(CData, ARG) catch |err| report.fatal(err, "Occured when getting CData userdata for ffi.address_of", .{});
 
         // Always pointer-to-exact-type: no array -> element decay.
         const pointee_src: *CType = cd.ctype;
         // Share the pointee (not owned). Pointees live in defs/arena and are
         // freed after orphan_ctypes in Ffi.deinit; pointer node must not release them.
-        const ptr_ct = self.gpa.create(CType) catch |err| log.fatal(err, "Occured when creating pointer CType for ffi.address_of", .{});
+        const ptr_ct = self.gpa.create(CType) catch |err| report.fatal(err, "Occured when creating pointer CType for ffi.address_of", .{});
         ptr_ct.* = .{
             .gpa = self.gpa,
             .ref_count = 1,
@@ -7731,11 +7957,12 @@ const Ffi = struct {
             .ffi_type = null,
         };
 
-        const ptr_storage = self.arena.create(?*anyopaque) catch |err| log.fatal(err, "Occured when allocating pointer storage for ffi.address_of", .{});
+        const arena_allocator = self.arena.allocator();
+        const ptr_storage = arena_allocator.create(?*anyopaque) catch |err| report.fatal(err, "Occured when allocating pointer storage for ffi.address_of", .{});
         ptr_storage.* = @ptrCast(@constCast(cd.value));
 
         // Lifetime owned by Ffi.orphan_ctypes until Ffi.deinit (after lua_close).
-        self.orphan_ctypes.append(self.gpa, ptr_ct) catch |err| log.fatal(err, "orphan_ctypes append failed", .{});
+        self.orphan_ctypes.append(self.gpa, ptr_ct) catch |err| report.fatal(err, "orphan_ctypes append failed", .{});
 
         var result: CData = undefined;
         result.init(ptr_ct, @ptrCast(ptr_storage));
@@ -7744,7 +7971,7 @@ const Ffi = struct {
     }
 
     // Returns true if obj is a CType userdata.
-    pub fn is_ctype(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn isCtype(self: @This(), vm: *zlua.Lua) i32 {
         _ = self;
         if (vm.getTop() < 1) {
             vm.pushBoolean(false);
@@ -7755,7 +7982,7 @@ const Ffi = struct {
     }
 
     // Returns true if obj is a CData userdata.
-    pub fn is_cdata(self: @This(), vm: *zlua.Lua) i32 {
+    pub fn isCdata(self: @This(), vm: *zlua.Lua) i32 {
         _ = self;
         if (vm.getTop() < 1) {
             vm.pushBoolean(false);
@@ -7775,8 +8002,8 @@ const Ffi = struct {
             vm.pushBoolean(false);
             return 1;
         }
-        const a = (vm.toUserdata(*CType, A) catch |err| log.fatal(err, "Occured when getting CType userdata for CType.__eq", .{})).*;
-        const b = (vm.toUserdata(*CType, B) catch |err| log.fatal(err, "Occured when getting CType userdata for CType.__eq", .{})).*;
+        const a = (vm.toUserdata(*CType, A) catch |err| report.fatal(err, "Occured when getting CType userdata for CType.__eq", .{})).*;
+        const b = (vm.toUserdata(*CType, B) catch |err| report.fatal(err, "Occured when getting CType userdata for CType.__eq", .{})).*;
         vm.pushBoolean(a == b);
         return 1;
     }

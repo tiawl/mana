@@ -1,10 +1,10 @@
-function run:getPlatform(outputs, build_data)
-    io.stderr:write(outputs.get_docker_version[1].Platform.Name .. "\n")
-end
+-- Happy path with extra CLI arguments forwarded into the build context.
 
 function build:getPlatform()
-    newDockerRestTask("get_docker_version", self.argv[1], self.argv[2], self.argv[3], JSON_EMPTY_OBJECT)
-    newCustomTask("get_platform", run.getPlatform, nil)
-    taskDependsOn("get_platform", "get_docker_version")
-    newDockerBuildkitTask("build_base", self.argv[1], self.argv[4], "base:latest", JSON_EMPTY_OBJECT)
+    local get_docker_version = mana.build.add_docker_rest_task(arg[1], arg[2], arg[3], JSON_EMPTY_OBJECT)
+    local get_platform = mana.build.add_custom_task(function(self, build_data)
+        io.stderr:write(get_docker_version.output[1].Platform.Name .. "\n")
+    end, nil)
+    get_platform:depends_on(get_docker_version)
+    local build_base = mana.build.add_docker_buildkit_task(arg[1], arg[4], "base:latest", JSON_EMPTY_OBJECT)
 end

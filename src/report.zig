@@ -1,0 +1,450 @@
+//! Structured, colourised reporting and process termination.
+//!
+//! Defines the severity levels (verbose/debug/note/info/warning/error/fatal)
+//! used throughout mana, maps them to process exit codes, and provides both
+//! non-terminating reporters and noreturn helpers, plus a Lua-facing
+//! `LuaError` userdata that carries source location and structured details
+//! when a script fails.
+//!
+//! Intended import name is `report`, so public names avoid a redundant
+//! `report.` prefix (e.g. `report.fail`, not `report.fail`).
+
+const std = @import("std");
+const zlua = @import("zlua");
+
+const Color = enum {
+    red,
+    orange,
+    yellow,
+    pink,
+
+    fn esc(self: @This()) []const u8 {
+        return switch (self) {
+            .red => "\x1b[38;5;196m",
+            .orange => "\x1b[38;5;208m",
+            .yellow => "\x1b[38;5;226m",
+            .pink => "\x1b[38;5;201m",
+        };
+    }
+};
+
+// Process exit status used by the noreturn helpers below.
+//
+//   ok / warn -> 0  (warnings are non-fatal; the process continues or exits cleanly)
+//   err       -> 1  (reproducible user/script error; user can fix it)
+//   fatal     -> 2  (internal / unreproducible failure; open an issue)
+//   info      -> 3  (clean early exit after --help / --version)
+//
+// Severity levels themselves (verbose/debug/note/info/warning/error/fatal)
+// are described in DOC.md; only error and fatal terminate the process here.
+pub const ExitCode = enum {
+    ok,
+    err,
+    fatal,
+    info,
+    warn,
+
+    pub fn backingInt(self: @This()) u8 {
+        return switch (self) {
+            .ok => 0,
+            .err => 1,
+            .fatal => 2,
+            .info => 3,
+            .warn => @This().ok.backingInt(),
+        };
+    }
+};
+
+fn init(writer: *std.Io.Writer) struct { std.zon.Serializer, std.Io.Terminal } {
+    return .{
+        .{
+            .writer = writer,
+            .options = .{ .whitespace = true },
+        },
+        .{
+            .writer = writer,
+            .mode = .escape_codes,
+        },
+    };
+}
+
+fn Debug(comptime Details: type) type {
+    return struct {
+        details: Details,
+
+        pub fn format(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            var serializer, var term = init(writer);
+            writer.writeAll(Color.pink.esc()) catch return error.WriteFailed;
+            var outer = try serializer.beginStruct(.{});
+            try outer.field("debug", self.details, .{});
+            try outer.end();
+            term.setColor(.reset) catch return error.WriteFailed;
+        }
+    };
+}
+
+// Build a colourised, ZON-formatted log record type for a given severity.
+// `tips` is an optional fixed string appended to fatal records (issue URL).
+fn LevelMessage(comptime level_name: []const u8, comptime color: Color, comptime tips: ?[]const u8) fn (comptime Details: type) type {
+    return struct {
+        fn Type(comptime Details: type) type {
+            return struct {
+                id: anyerror,
+                message: []const u8,
+                details: Details,
+
+                pub fn format(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+                    var serializer, var term = init(writer);
+                    writer.writeAll(color.esc()) catch return error.WriteFailed;
+                    var outer = try serializer.beginStruct(.{});
+                    var inner = try outer.beginStructField(level_name, .{});
+                    try inner.fieldPrefix("id");
+                    try serializer.ident(@errorName(self.id));
+                    try inner.field("message", self.message, .{});
+                    try inner.field("details", self.details, .{});
+                    if (comptime tips) |t| try inner.field("tips", t, .{});
+                    try inner.end();
+                    try outer.end();
+                    term.setColor(.reset) catch return error.WriteFailed;
+                }
+            };
+        }
+    }.Type;
+}
+
+const Warning = LevelMessage("warning", .yellow, null);
+const Error = LevelMessage("error", .red, null);
+const Fatal = LevelMessage("fatal", .orange, "Please open an issue here: https://github.com/tiawl/mana/issues");
+
+// Non-terminating printers.  warn/debug return to the caller; the noreturn
+// wrappers err() / fatal() below print and then exit.
+pub const Logger = struct {
+    pub fn debug(details: anytype) void {
+        std.debug.print("{f}\n", .{Debug(@TypeOf(details)){ .details = details }});
+    }
+
+    pub fn warn(e: anyerror, message: []const u8, details: anytype) void {
+        std.debug.print("{f}\n", .{Warning(@TypeOf(details)){
+            .id = e,
+            .message = message,
+            .details = details,
+        }});
+    }
+
+    pub fn fatal(e: anyerror, message: []const u8, details: anytype) void {
+        std.debug.print("{f}\n", .{Fatal(@TypeOf(details)){
+            .id = e,
+            .message = message,
+            .details = details,
+        }});
+    }
+
+    pub fn err(e: anyerror, message: []const u8, details: anytype) void {
+        std.debug.print("{f}\n", .{Error(@TypeOf(details)){
+            .id = e,
+            .message = message,
+            .details = details,
+        }});
+    }
+};
+
+// Non-terminating public entry points (always go through the user callback when installed).
+
+// User report callback
+//
+// If the user's mana.lua defines a global `function report(rec) ... end`, the
+// scripting layer installs a Context.  Every structured record passes
+// through that callback before (or instead of) the default ZON printer.
+//
+// Integer return codes from `report`:
+//   0 (or nil / non-integer)  default     - mana prints the ZON record;
+//                                           termination policy unchanged
+//   1                         handled     - skip mana's printer; termination
+//                                           policy unchanged
+//   2                         claim_exit  - skip mana's printer AND skip
+//                                           mana's process exit for this
+//                                           event.  The callback is
+//                                           then responsible for calling
+//                                           os.exit if the process should die.
+//
+// For non-terminating reporters (`fail` / `severe` / `LuaError.consume`),
+// claim_exit only suppresses the printer; the scheduler still marks the task
+// failed and continues the DAG.  claim_exit matters for process-level
+// `err` / `fatal` and for the final aggregated `exit()`.
+
+pub const Action = enum(i32) {
+    default = 0,
+    handled = 1,
+    claim_exit = 2,
+
+    pub fn fromInt(n: i32) Action {
+        return switch (n) {
+            1 => .handled,
+            2 => .claim_exit,
+            else => .default,
+        };
+    }
+
+    pub fn skipPrint(self: @This()) bool {
+        return self != .default;
+    }
+
+    pub fn skipExit(self: @This()) bool {
+        return self == .claim_exit;
+    }
+};
+
+// Installed by the scripting layer when a global `report` function exists.
+// `call` receives stringly-typed fields so it can push a Lua table without
+// depending on Zig anytype details.  `exit_code` is non-null only for the
+// final process-exit report (`level == "exit"`).
+pub const Context = struct {
+    userdata: *anyopaque,
+    call: *const fn (ctx: *Context, level: []const u8, id: []const u8, message: []const u8, details: []const u8, exit_code: ?u8) Action,
+};
+
+var report_mutex: std.Io.Mutex = .init;
+var report_io: ?std.Io = null;
+var report_context: ?*Context = null;
+// Re-entrancy guard: a report callback must not trigger another report on the
+// same thread (e.g. by calling a mana API that fails).  Nested attempts fall
+// back to the default printer without re-entering Lua.
+threadlocal var report_depth: u8 = 0;
+
+pub fn install(ctx: *Context, io: std.Io) void {
+    report_io = io;
+    report_mutex.lock(io) catch {
+        // Still install; concurrent reporters will fall back to default if
+        // they cannot take the lock.
+        report_context = ctx;
+        return;
+    };
+    defer report_mutex.unlock(io);
+    report_context = ctx;
+}
+
+pub fn clear() void {
+    const io = report_io orelse {
+        report_context = null;
+        return;
+    };
+    report_mutex.lock(io) catch {
+        report_context = null;
+        report_io = null;
+        return;
+    };
+    defer report_mutex.unlock(io);
+    report_context = null;
+    report_io = null;
+}
+
+fn dispatchReport(level: []const u8, id: []const u8, message: []const u8, details: []const u8, exit_code: ?u8) Action {
+    // Nested report from inside a callback: skip both re-entry into the
+    // user callback and the default printer (returning .handled).
+    if (report_depth > 0) return .handled;
+    const io = report_io orelse return .default;
+    report_mutex.lock(io) catch return .default;
+    defer report_mutex.unlock(io);
+    const ctx = report_context orelse return .default;
+    report_depth += 1;
+    defer report_depth -= 1;
+    return ctx.call(ctx, level, id, message, details, exit_code);
+}
+
+fn formatDetails(details: anytype) []const u8 {
+    // Best-effort; empty on failure so reporting never becomes fallible.
+    return std.fmt.allocPrint(std.heap.page_allocator, "{any}", .{details}) catch "<details>";
+}
+
+fn freeDetails(s: []const u8) void {
+    if (s.len == 0 or std.mem.eql(u8, s, "<details>")) return;
+    std.heap.page_allocator.free(s);
+}
+
+fn dispatchTyped(level: []const u8, id: anyerror, message: []const u8, details: anytype) Action {
+    const details_str = formatDetails(details);
+    defer freeDetails(details_str);
+    return dispatchReport(level, @errorName(id), message, details_str, null);
+}
+
+// Non-terminating reporters.
+
+// Error-level record without exiting the process (task-scoped failures).
+pub fn fail(id: anyerror, comptime message: []const u8, details: anytype) void {
+    const action = dispatchTyped("error", id, message, details);
+    if (!action.skipPrint()) Logger.err(id, message, details);
+}
+
+// Fatal-level record without exiting the process (rare; scheduler bookkeeping).
+pub fn severe(id: anyerror, comptime message: []const u8, details: anytype) void {
+    const action = dispatchTyped("fatal", id, message, details);
+    if (!action.skipPrint()) Logger.fatal(id, message, details);
+}
+
+// Warning-level record.
+pub fn warn(id: anyerror, comptime message: []const u8, details: anytype) void {
+    const action = dispatchTyped("warning", id, message, details);
+    if (!action.skipPrint()) Logger.warn(id, message, details);
+}
+
+// Debug-level record.
+pub fn debug(details: anytype) void {
+    const details_str = formatDetails(details);
+    defer freeDetails(details_str);
+    const action = dispatchReport("debug", "", "", details_str, null);
+    if (!action.skipPrint()) Logger.debug(details);
+}
+
+// Reproducible error: print and exit with code 1, unless the user callback
+// returns claim_exit (2) and takes over termination.
+pub fn err(id: anyerror, comptime message: []const u8, details: anytype) noreturn {
+    const action = dispatchTyped("error", id, message, details);
+    if (!action.skipPrint()) Logger.err(id, message, details);
+    if (action.skipExit()) {
+        // Callback returned 2 and must have terminated the process itself.
+        std.debug.panic("report() returned 2 (claim_exit) for a process-level error but did not terminate the process", .{});
+    }
+    exit(ExitCode.err);
+}
+
+// Unreproducible / internal failure: print and exit with code 2, unless the
+// user callback claims termination.
+pub fn fatal(id: anyerror, comptime message: []const u8, details: anytype) noreturn {
+    const action = dispatchTyped("fatal", id, message, details);
+    if (!action.skipPrint()) Logger.fatal(id, message, details);
+    if (action.skipExit()) {
+        std.debug.panic("report() returned 2 (claim_exit) for a process-level fatal but did not terminate the process", .{});
+    }
+    exit(ExitCode.fatal);
+}
+
+// Single exit path.  Emits a final `level = "exit"` report so the user can
+// observe the aggregated code and optionally claim termination (return 2).
+pub fn exit(code: ExitCode) noreturn {
+    const details_str = std.fmt.allocPrint(std.heap.page_allocator, "exit_code={d}", .{code.backingInt()}) catch "";
+    defer freeDetails(details_str);
+    const action = dispatchReport("exit", "", "process exit", details_str, code.backingInt());
+    if (action.skipExit()) {
+        std.debug.panic("report() returned 2 (claim_exit) for process exit but did not terminate the process", .{});
+    }
+    std.process.exit(code.backingInt());
+}
+
+// Structured error raised into (or recovered from) Lua.
+//
+// Constructed by lua.err: allocates DebugInfo + typed details, attaches the
+// `err` metatable, then calls lua_error.  If the error escapes back to Zig:
+//   - raise()          reports, frees, and exits with code 1 (process-level)
+//   - consume() reports, frees, and returns (task-scoped; scheduler
+//                      marks the task failed and continues the DAG)
+pub const LuaError = struct {
+    gpa: std.mem.Allocator,
+    id: anyerror,
+    debug_info: ?*zlua.DebugInfo,
+    details: ?*const anyopaque,
+    format_fn: *const fn (@This(), writer: *std.Io.Writer) std.Io.Writer.Error!void,
+    destroy_fn: *const fn (@This()) void,
+
+    pub fn format(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try self.format_fn(self, writer);
+    }
+
+    pub fn raise(self: *@This()) noreturn {
+        // Details are already embedded in the formatted record; pass the error
+        // name as id and let the default printer render the full structure.
+        const action = dispatchReport("error", @errorName(self.id), "Lua error", "", null);
+        if (!action.skipPrint()) std.debug.print("{f}\n", .{self.*});
+        self.destroy_fn(self.*);
+        self.debug_info = null;
+        self.details = null;
+        if (action.skipExit()) {
+            std.debug.panic("report() returned 2 (claim_exit) for a LuaError.raise but did not terminate the process", .{});
+        }
+        exit(ExitCode.err);
+    }
+
+    // Report and free without exiting.  Used when a LuaError is recovered
+    // inside a custom task so the scheduler can mark that task failed and
+    // continue.  Nulls owned pointers so a later `__gc` does not double-free.
+    pub fn consume(self: *@This()) void {
+        const action = dispatchReport("error", @errorName(self.id), "Lua error", "", null);
+        if (!action.skipPrint()) std.debug.print("{f}\n", .{self.*});
+        self.destroy_fn(self.*);
+        self.debug_info = null;
+        self.details = null;
+    }
+};
+
+// Type-specialised format/destroy pair baked into a LuaError at construction
+// time so the userdata can print its details without carrying a generic type
+// parameter at runtime.
+fn LuaErrorFormatter(comptime Details: type, comptime message: []const u8) type {
+    return struct {
+        fn format(lua_err: LuaError, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            const details: *const Details = @ptrCast(@alignCast(lua_err.details.?));
+            var serializer, var term = init(writer);
+            writer.writeAll(Color.red.esc()) catch return error.WriteFailed;
+            var outer = try serializer.beginStruct(.{});
+            var inner = try outer.beginStructField("error", .{});
+            var lines: std.ArrayList([]const u8) = .empty;
+            defer lines.deinit(lua_err.gpa);
+            var raw = false;
+            var i: u32 = 1;
+            var it = std.mem.splitScalar(u8, std.mem.trim(u8, lua_err.debug_info.?.source, "\n"), '\n');
+            while (it.next()) |line| {
+                lines.append(lua_err.gpa, lua_err.gpa.print("{d: <3}| {s}", .{ i, line }) catch {
+                    raw = true;
+                    break;
+                }) catch {
+                    raw = true;
+                    break;
+                };
+                i += 1;
+            }
+            if (raw) {
+                try inner.field("script", lua_err.debug_info.?.source, .{});
+            } else try inner.field("script", lines.items, .{});
+
+            try inner.field("line", lua_err.debug_info.?.current_line, .{});
+            try inner.fieldPrefix("id");
+            try serializer.ident(@errorName(lua_err.id));
+            try inner.field("message", message, .{});
+            try inner.field("details", details.*, .{});
+            try inner.end();
+            try outer.end();
+            term.setColor(.reset) catch return error.WriteFailed;
+        }
+
+        fn destroy(lua_err: LuaError) void {
+            if (lua_err.debug_info) |di| lua_err.gpa.destroy(di);
+            if (lua_err.details) |d| {
+                const details: *Details = @ptrCast(@alignCast(@constCast(d)));
+                lua_err.gpa.destroy(details);
+            }
+        }
+    };
+}
+
+pub const lua = struct {
+    // Build a LuaError userdata, attach the `err` metatable, and longjmp into
+    // the Lua error handler (lua_error).  Captures the caller's source line
+    // via the debug API so the eventual printed record includes script context.
+    pub fn err(vm: *zlua.Lua, id: anyerror, comptime message: []const u8, details: anytype) noreturn {
+        const u = vm.newUserdata(LuaError, 0);
+        u.gpa = vm.allocator();
+        u.debug_info = u.gpa.create(zlua.DebugInfo) catch |e| fatal(e, "Occured when building Lua error", .{});
+        u.debug_info.?.* = vm.getStack(1) catch |e| fatal(e, "Occured when requesting Lua debug info", .{});
+        vm.getInfo(.{ .n = true, .S = true, .l = true }, u.debug_info.?);
+        u.id = id;
+        const d = u.gpa.create(@TypeOf(details)) catch |e| fatal(e, "Occured when building Lua error", .{});
+        d.* = details;
+        u.details = d;
+        const Formatter = LuaErrorFormatter(@TypeOf(details), message);
+        u.format_fn = Formatter.format;
+        u.destroy_fn = Formatter.destroy;
+        const ERROR_NPOS = -2;
+        _ = vm.getGlobal("err");
+        vm.setMetatable(ERROR_NPOS);
+        vm.raiseError();
+    }
+};

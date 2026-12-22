@@ -1,7 +1,7 @@
 dofile("../common.lua")
 
 function build:testSuite()
-  assert_true(ffi.os ~= nil, "ffi.os found")
-  io.stderr:write(string.format("  [ok] ffi.os = %s\n", tostring(ffi.os)))
-  io.stderr:write("[ok] ffi.os\n")
+  assert_true(mana.ffi.os ~= nil, "mana.ffi.os found")
+  io.stderr:write(string.format("  [ok] mana.ffi.os = %s\n", tostring(mana.ffi.os)))
+  io.stderr:write("[ok] mana.ffi.os\n")
 end

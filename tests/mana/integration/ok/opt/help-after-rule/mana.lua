@@ -1,10 +1,10 @@
-function run:getPlatform(outputs, build_data)
-    io.stderr:write(outputs.get_docker_version[1].Platform.Name .. "\n")
-end
+-- --help appears after the rule name; help should still win (exit info).
 
 function build:getPlatform()
-    io.stderr:write(self.argv[1].."\n")
-    newDockerRestTask("get_docker_version", "v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
-    newCustomTask("get_platform", run.getPlatform, nil)
-    taskDependsOn("get_platform", "get_docker_version")
+    io.stderr:write(arg[1] .. "\n")
+    local get_docker_version = mana.build.add_docker_rest_task("v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
+    local get_platform = mana.build.add_custom_task(function(self, build_data)
+        io.stderr:write(get_docker_version.output[1].Platform.Name .. "\n")
+    end, nil)
+    get_platform:depends_on(get_docker_version)
 end

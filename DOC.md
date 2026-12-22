@@ -30,15 +30,13 @@ The project targets Linux only.
 A minimal configuration that talks to the Docker Engine and prints a greeting:
 
 ```lua
-function run:printPlatformAndSayHello(outputs, build_data)
-    io.stderr:write(outputs.get_docker_version[1].Platform.Name .. "\n")
-    io.stderr:write("Hello world !\n")
-end
-
 function build:hello()
-    newDockerRestTask("get_docker_version", "v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
-    newCustomTask("hello", run.printPlatformAndSayHello, nil)
-    taskDependsOn("hello", "get_docker_version")
+    local get_docker_version = mana.build.add_docker_rest_task("v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
+    local hello = mana.build.add_custom_task(function(self, build_data)
+        io.stderr:write(get_docker_version.output[1].Platform.Name .. "\n")
+        io.stderr:write("Hello world !\n")
+    end, nil)
+    hello:depends_on(get_docker_version)
 end
 ```
 
@@ -85,6 +83,12 @@ Globals installed for every script:
 - `arg` - table of rule arguments passed on the command line.
 - `JSON_NULL` - sentinel representing a JSON null (distinct from Lua `nil`).
 - `JSON_EMPTY_OBJECT` - empty table tagged so that it is serialised as a JSON object `{}` rather than an array `[]`.
+- `mana` - root table for the public API:
+  - `mana.build.*` - build-context only constructors (`add_docker_rest_task`, `add_docker_buildkit_task`, `add_custom_task`, `add_mutex`)
+  - `mana.run.*` - run-context only helpers (`call_docker_rest`, `call_docker_buildkit`)
+  - `mana.ffi.*` - the explicit FFI surface (available in both contexts)
+- `Task` / `Mutex` - metatables for the userdata returned by the `mana.build.add_*` constructors
+- `build` / `run` - tables used as the `__index` of the instance objects passed as the first argument to `build:` / `run:` functions
 
 ---
 
@@ -94,11 +98,11 @@ Globals installed for every script:
 
 Only the `build:<rule>` functions (and anything they call) run in the build context. Here you:
 
-- declare tasks (`newCustomTask`, `newDockerRestTask`, `newDockerBuildkitTask`),
-- express ordering with `taskDependsOn`,
-- create named mutexes with `newMutex`,
+- declare tasks (`mana.build.add_custom_task`, `mana.build.add_docker_rest_task`, `mana.build.add_docker_buildkit_task`) - each returns a `Task` object,
+- express ordering with `Task:depends_on` / `Task:runs_after`,
+- create mutexes with `mana.build.add_mutex` - returns a `Mutex` object,
 - prepare any static data that will be handed to run-time tasks,
-- load dynamic libraries with `ffi.load` / `ffi.bind` (recommended only here).
+- load dynamic libraries with `mana.ffi.load` / `mana.ffi.bind` (recommended only here).
 
 No Docker work and no side-effecting I/O that depends on task results should happen here; the build phase is purely declarative. Calling a run-only API from the build context raises a structured error.
 
@@ -107,7 +111,7 @@ No Docker work and no side-effecting I/O that depends on task results should hap
 Only the `run:<name>` functions that were registered as custom tasks by the selected rule execute in the run context. Characteristics:
 
 - each task receives its own OS thread and its own Lua stack,
-- direct Docker requests are allowed (`dockerRest`, `dockerBuildkit`),
+- direct Docker requests are allowed (`mana.run.call_docker_rest`, `mana.run.call_docker_buildkit`),
 - tasks that have no dependency relationship may run concurrently,
 - the only safe way to share mutable global state is through the mutex API (or by making the dependency graph sequential).
 
@@ -117,20 +121,20 @@ Calling a build-only API from the run context raises a structured error.
 
 Globals that are written by one task and read by another are race-prone. Two approaches exist:
 
-1. Force sequential execution with `taskDependsOn` (simple but reduces parallelism).
+1. Force sequential execution with `Task:depends_on` (simple but reduces parallelism).
 2. Protect the critical section with a mutex:
 
 ```lua
 -- build context
-newMutex("accessMessage")
+local accessMessage = mana.build.add_mutex()
 
--- run context (inside a custom task)
-lockMutex("accessMessage")
+-- run context (inside a custom task; capture the mutex in a closure or build_data)
+accessMessage:lock()
 -- read / write the shared value
-unlockMutex("accessMessage")
+accessMessage:unlock()
 ```
 
-`newMutex` is legal only in the build context; `lockMutex` / `unlockMutex` are legal only in the run context.
+`mana.build.add_mutex` is legal only in the build context; `Mutex:lock` / `Mutex:unlock` are legal only in the run context.
 
 ---
 
@@ -159,40 +163,111 @@ There is currently no command-line flag to filter log levels. Fatal messages ind
 
 Structured errors raised into Lua appear as an `err` userdata that carries source location and details. If the error escapes back to Zig it is printed and the process exits with code 1.
 
+### User `report` callback
+
+If `mana.lua` defines a global `function report(rec) ... end`, every structured record is delivered to it before (or instead of) the default ZON printer. `rec` fields:
+
+| Field | Meaning |
+|-------|---------|
+| `level` | `"error"`, `"warning"`, `"fatal"`, `"debug"`, or `"exit"` |
+| `id` | error id string (e.g. `TaskGraphSummary`) |
+| `message` | human-readable message |
+| `details` | stringified detail table (includes `failed_tasks` / `failed_error_ids` / `skipped_tasks` on the final summary) |
+| `exit_code` | present only on the final `"exit"` record |
+
+Integer return codes from `report`:
+
+- `0` / `nil` - default: mana prints the record; termination policy unchanged
+- `1` - handled: skip mana's printer; termination policy unchanged
+- `2` - claim_exit: skip printer **and** mana's process exit for this event (callback must call `os.exit` if the process should die)
+
 ---
 
 ## 6. Tasks & Scheduling
 
-Tasks form a DAG. A task becomes runnable only after all of its dependencies have completed successfully.
+Tasks form a DAG. A task becomes runnable only after all of its dependencies have reached a terminal status (`ok`, `failed`, or `skipped`).
 
-- `newCustomTask(name, fn, build_data)` - arbitrary Lua function.
-- `newDockerRestTask(name, api_version, path, method, body)` - HTTP call against the Docker Engine API.
-- `newDockerBuildkitTask(name, api_version, context, tag, body)` - BuildKit image build (context directory, image tag, optional parameters object).
-- `taskDependsOn(child, parent)` - edge in the graph (`child` waits for `parent`).
+- `mana.build.add_custom_task(fn, build_data)` - arbitrary Lua function; returns a `Task`.
+- `mana.build.add_docker_rest_task(api_version, path, method, body)` - HTTP call against the Docker Engine API; returns a `Task`.
+- `mana.build.add_docker_buildkit_task(api_version, context, tag, body)` - BuildKit image build (context directory, image tag, optional parameters object); returns a `Task`.
+- `Task:depends_on(parent)` - hard edge (receiver waits for `parent`; unsuccessful parent skips the receiver).
+- `Task:runs_after(parent)` - soft edge (ordering only; unsuccessful parent does **not** skip the receiver).
+- Dependency results are read from the `Task` object itself: `.output`, `.status`, `.error_id` (capture the task in a closure or pass it via `build_data`).
 
-Each custom task receives two arguments:
+Each custom task is called as:
 
-- `outputs` - a table of results produced by the tasks it depends on,
-- `build_data` - the (immutable) value that was supplied at declaration time (or `nil`).
+```lua
+function run:my_task(build_data)
+```
 
-**Return values.** Return a table from a custom task if later tasks need to consume its results. Docker REST tasks automatically publish the decoded JSON response under the task's name. The response is wrapped in a one-element array for uniformity, so you normally read `outputs.<task_name>[1]`.
+- `build_data` - the (immutable) value supplied at declaration time (or `nil`).
+- Dependency results are available on the `Task` objects themselves (`.output`, `.status`, `.error_id`); capture them in a closure or pass them via `build_data`:
+
+```lua
+dep.status     -- "ok" | "failed" | "skipped"
+dep.error_id   -- present when status is "failed" or "skipped"
+dep.output     -- JSON result, or JSON_NULL when failed/skipped/no output
+```
+
+**Return values.** Return a table from a custom task if later tasks need to consume its results. Docker REST tasks automatically publish the decoded JSON response on the task as `.output`. The response is wrapped in a one-element array for uniformity, so you normally read `task.output[1]` (capture the `Task` in a closure or pass it via `build_data`). Soft dependencies can inspect `task.status` (`"ok"` / `"failed"` / `"skipped"`) and `task.error_id`.
 
 Because every task owns a private Lua state, local variables never race. Only deliberately shared globals (or external resources) need protection.
+
+### Task failure isolation
+
+Recoverable failures (script errors, most Docker/network errors) mark the task `failed`, record the error id on the node, report via `report.fail` without exiting the process, and let independent siblings continue. Dependents of a failed or skipped task are themselves `skipped` unless the dependency was declared with `Task:runs_after`. After the whole graph finishes, statuses are aggregated into a single process exit code; a `TaskGraphSummary` record lists failed task names, their error ids, and skipped dependents. A user `function report(rec)` callback may intercept printing (return `1`) or claim process termination (return `2`).
+
+Example - hard isolation (default):
+
+```lua
+function run:boom()
+  error("intentional")
+end
+
+function run:after(outputs, build_data, statuses)
+  -- not reached: hard dependency failed
+end
+
+function build:hello()
+  local boom = mana.build.add_custom_task(run.boom, nil)
+  local after = mana.build.add_custom_task(run.after, nil)
+  after:depends_on(boom)
+end
+```
+
+Example - soft dependency that inspects the failure:
+
+```lua
+function run:after(outputs, build_data, statuses)
+  if statuses.boom.status == "failed" then
+    io.stderr:write("boom failed with " .. tostring(statuses.boom.error_id) .. "\n")
+    return { recovered = true }
+  end
+  return outputs.boom
+end
+
+function build:hello()
+  local boom = mana.build.add_custom_task(run.boom, nil)
+  local after = mana.build.add_custom_task(run.after, nil)
+  after:runs_after(boom)
+end
+```
 
 ---
 
 ## 7. Docker Integration
 
-mana speaks the Docker Engine HTTP API directly. The helper `newDockerRestTask` constructs a task that performs a single request and stores the JSON response under the task's name in the `outputs` table of every dependent task.
+mana speaks the Docker Engine HTTP API directly. The helper `mana.build.add_docker_rest_task` constructs a task that performs a single request and stores the JSON response under the task's auto-generated `.id` in the `outputs` table of every dependent task.
 
 Typical pattern:
 
 ```lua
-newDockerRestTask("get_docker_version", "v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
-taskDependsOn("my_follow_up", "get_docker_version")
+local get_docker_version = mana.build.add_docker_rest_task("v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
+local my_follow_up = mana.build.add_custom_task(run.follow_up, nil)
+my_follow_up:depends_on(get_docker_version)
 ```
 
-Inside the follow-up task you read `outputs.get_docker_version[1]` (the response is wrapped in a one-element array).
+Inside the follow-up task you read `get_docker_version.output[1]` (the response is wrapped in a one-element array). Capture the `Task` in a closure or pass it via `build_data`.
 
 API version strings must be of the form `vMAJOR.MINOR` (e.g. `v1.56`).
 
@@ -201,19 +276,19 @@ All Docker interaction is asynchronous with respect to other tasks; a long-runni
 BuildKit builds are declared the same way. The `context` argument is a path to a build context directory; `tag` is the image name to produce; `body` is a JSON object of extra parameters (use `JSON_EMPTY_OBJECT` when none are needed):
 
 ```lua
-newDockerBuildkitTask("build_base", "v1.56", "./dockerfiles/base", "base:latest", JSON_EMPTY_OBJECT)
+local build_base = mana.build.add_docker_buildkit_task("v1.56", "./dockerfiles/base", "base:latest", JSON_EMPTY_OBJECT)
 ```
 
-Inside a custom task you can also issue Docker calls directly with the run-context helpers `dockerRest` and `dockerBuildkit`. These perform the request immediately and return the decoded response (they do not declare a named task in the DAG):
+Inside a custom task you can also issue Docker calls directly with the run-context helpers `mana.run.call_docker_rest` and `mana.run.call_docker_buildkit`. These perform the request immediately and return the decoded response (they do not declare a named task in the DAG):
 
 ```lua
 function run:printPlatformAndSayHello(outputs, build_data)
-    local version = dockerRest("v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
+    local version = mana.run.call_docker_rest("v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
     io.stderr:write(version[1].Platform.Name .. "\n")
 end
 
 function build:hello()
-    newCustomTask("hello", run.printPlatformAndSayHello, nil)
+    mana.build.add_custom_task(run.printPlatformAndSayHello, nil)
 end
 ```
 
@@ -227,8 +302,8 @@ mana embeds its own FFI. It is deliberately lower-level and more explicit than t
 
 - No hidden control flow, no array decay, no default argument promotions, no silent integer/bool conversions.
 - The API stays as close as possible to the underlying C types and calling convention.
-- Comfort features (sugar, automatic casts, `ffi.new`, overloaded initialisers, ...) are omitted so that users can re-implement exactly the subset they need.
-- Call arguments and field/element writes (`*_new_index`, `ptr_new_deref`) accept **only CData values**. Box scalars with `ffi.int_cast` / `ffi.float_cast` / `ffi.cdata` (or the typed helpers) before writing; use `*_from_table` constructors when building aggregates from Lua tables.
+- Comfort features (sugar, automatic casts, `mana.ffi.new`, overloaded initialisers, ...) are omitted so that users can re-implement exactly the subset they need.
+- Call arguments and field/element writes (`*_new_index`, `ptr_new_deref`) accept **only CData values**. Box scalars with `mana.ffi.int_cast` / `mana.ffi.float_cast` / `mana.ffi.cdata` (or the typed helpers) before writing; use `*_from_table` constructors when building aggregates from Lua tables.
 
 You will feel closer to a thin C binding than to the LuaJIT experience. The benefit is predictability: what you write is what the machine does.
 
@@ -239,216 +314,264 @@ Differences between both APIs are numerous. It is not useful to list them all. T
 ### Basic workflow
 
 ```lua
-ffi.namespace("libc")
-ffi.cdef("libc", [[
+mana.ffi.namespace("libc")
+mana.ffi.cdef("libc", [[
   int abs(int x);
   size_t strlen(const char *s);
   void *malloc(size_t size);
   void free(void *ptr);
 ]])
-ffi.bind("libc")
+mana.ffi.bind("libc")
 
 -- obtain a ctype
-local int_t = ffi.ctype("libc", "int")
+local int_t = mana.ffi.ctype("libc", "int")
 
 -- allocate zero-filled cdata, then box a scalar value
-local x = ffi.int_cast(int_t, -42)
+local x = mana.ffi.int_cast(int_t, -42)
 
 -- or allocate and write through a pointer view (value must be cdata):
---   local x = ffi.cdata(int_t)
---   ffi.ptr_new_deref(ffi.address_of(x), ffi.int_cast(int_t, -42))
+--   local x = mana.ffi.cdata(int_t)
+--   mana.ffi.ptr_new_deref(mana.ffi.address_of(x), mana.ffi.int_cast(int_t, -42))
 
 -- call (every argument must already be cdata)
-local r = ffi.call(ffi.C.libc.abs, x)
-print(ffi.number_from_int(r))  -- 42
+local r = mana.ffi.call(mana.ffi.C.libc.abs, x)
+print(mana.ffi.number_from_int(r))  -- 42
 ```
 
-Aggregates are built with the dedicated `*_from_table` constructors, and fields or elements are written with the dedicated `*_new_index` helpers. **The value argument must already be CData** (plain Lua numbers, strings, and tables are rejected with `Ffi*ValueExpectedCData`; box scalars with `ffi.int_cast` / `ffi.float_cast` / `ffi.cdata`, and nested aggregates with `struct_from_table` / `arr_from_table` / ...):
+Aggregates are built with the dedicated `*_from_table` constructors, and fields or elements are written with the dedicated `*_new_index` helpers. **The value argument must already be CData** (plain Lua numbers, strings, and tables are rejected with `Ffi*ValueExpectedCData`; box scalars with `mana.ffi.int_cast` / `mana.ffi.float_cast` / `mana.ffi.cdata`, and nested aggregates with `struct_from_table` / `arr_from_table` / ...):
 
 ```lua
-local point_t = ffi.ctype("types", "struct point2")  -- after a matching cdef
-local int32_t = ffi.ctype("types", "int32_t")
-local float_t = ffi.ctype("types", "float")
-local p = ffi.struct_from_table(point_t, { x = 10, y = -20 })
-ffi.struct_new_index(p, "x", ffi.int_cast(int32_t, 99))
+local point_t = mana.ffi.ctype("types", "struct point2")  -- after a matching cdef
+local int32_t = mana.ffi.ctype("types", "int32_t")
+local float_t = mana.ffi.ctype("types", "float")
+local p = mana.ffi.struct_from_table(point_t, { x = 10, y = -20 })
+mana.ffi.struct_new_index(p, "x", mana.ffi.int_cast(int32_t, 99))
 
-local int4_t = ffi.ctype("types", "int32_t[4]")
-local a = ffi.arr_from_table(int4_t, { 1, 2, 3, 4 })
-ffi.arr_new_index(a, 0, ffi.int_cast(int32_t, 42))
+local int4_t = mana.ffi.ctype("types", "int32_t[4]")
+local a = mana.ffi.arr_from_table(int4_t, { 1, 2, 3, 4 })
+mana.ffi.arr_new_index(a, 0, mana.ffi.int_cast(int32_t, 42))
 
 -- float / union fields: box with float_cast (or int_cast for the integer view)
-local u = ffi.cdata(ffi.ctype("types", "union i32f32"))
-ffi.union_new_index(u, "f", ffi.float_cast(float_t, 2.0))
-ffi.union_new_index(u, "i", ffi.int_cast(int32_t, 0x3F800000))  -- bit pattern of 1.0f
+local u = mana.ffi.cdata(mana.ffi.ctype("types", "union i32f32"))
+mana.ffi.union_new_index(u, "f", mana.ffi.float_cast(float_t, 2.0))
+mana.ffi.union_new_index(u, "i", mana.ffi.int_cast(int32_t, 0x3F800000))  -- bit pattern of 1.0f
 
 -- nested aggregate fields: pass a struct/array cdata, not a Lua table
-local rect_t = ffi.ctype("types", "struct rect")
-local r = ffi.cdata(rect_t)
-ffi.struct_new_index(r, "origin", ffi.struct_from_table(point_t, { x = 7, y = 8 }))
+local rect_t = mana.ffi.ctype("types", "struct rect")
+local r = mana.ffi.cdata(rect_t)
+mana.ffi.struct_new_index(r, "origin", mana.ffi.struct_from_table(point_t, { x = 7, y = 8 }))
 ```
 
 ### Core concepts
 
-- `ffi.ctype(ns, decl)` - parse a C type declaration, return a `CType` handle.
-- `ffi.cdata(ct [, nelem])` - allocate zero-filled storage. Fixed types take no initializer. Incomplete arrays (`T[]`) and flexible-array structs (VLS) take a non-negative `nelem` that sizes the runtime length.
-- `ffi.int_cast` / `ffi.float_cast` / string boxing helpers - box scalars into cdata. `int_cast` accepts a Lua number, boolean, or int/bool CData; `float_cast` accepts a Lua number or float CData. Required before `*_new_index` / `ptr_new_deref` writes (and before `ffi.call` arguments). Related converters: `enum_from_int` / `float_from_int` take int/bool CData only; `int_from_float` takes float CData only; `ptr_from_int` takes integer CData only. Read C strings back with `ffi.string_from_arr` / `ffi.string_from_ptr`.
-- `ffi.NULL` - the explicit null pointer sentinel (a `void *` cdata whose address is null). Lua `nil` is **not** accepted as a null pointer; pass `ffi.NULL` (or `ffi.ptr_cast(ptr_ct, ffi.NULL)` for a typed null).
-- `ffi.struct_from_table` / `ffi.union_from_table` / `ffi.arr_from_table` / `ffi.vec_from_table` - allocate an aggregate and initialise it from a Lua table. Use these when you need a table-shaped initializer.
-- `ffi.struct_new_index` / `ffi.union_new_index` / `ffi.arr_new_index` / `ffi.vec_new_index` - write a field or element of an existing aggregate; the value must be CData (integer/float/pointer/aggregate cdata as appropriate).
-- `ffi.ptr_new_deref(ptr, cd)` - store through a pointer cdata (`*ptr = cd`); `cd` must be CData. For an existing scalar cdata `x`, use `ffi.ptr_new_deref(ffi.address_of(x), boxed_value)`.
-- `ffi.struct_index` / `ffi.union_index` / `ffi.arr_index` / `ffi.vec_index` / `ffi.ptr_deref` - read a field, element, or pointed-to value as cdata.
-- `ffi.table_from_struct` / `ffi.table_from_union` / `ffi.table_from_arr` / `ffi.table_from_vec` - convert aggregate cdata back to a Lua table.
-- `ffi.number_from_int(cd)` - convert a scalar int/bool CData into a Lua number/integer.
-- `ffi.number_from_float(cd)` - convert a scalar float CData into a Lua number.
-- `ffi.bool_from_int(cd)` - convert a scalar int (0/1) or bool CData into a Lua boolean.
-- `ffi.bool_from_float(cd)` - convert a scalar float CData that holds exactly 0.0 or 1.0 into a Lua boolean.
-- `ffi.nil_from_nullptr(cd)` - convert a null pointer CData into Lua `nil`.
+- `mana.ffi.ctype(ns, decl)` - parse a C type declaration, return a `CType` handle.
+- `mana.ffi.cdata(ct [, nelem])` - allocate zero-filled storage. Fixed types take no initializer. Incomplete arrays (`T[]`) and flexible-array structs (VLS) take a non-negative `nelem` that sizes the runtime length.
+- `mana.ffi.int_cast` / `mana.ffi.float_cast` / string boxing helpers - box scalars into cdata. `int_cast` accepts a Lua number, boolean, or int/bool CData; `float_cast` accepts a Lua number or float CData. Required before `*_new_index` / `ptr_new_deref` writes (and before `mana.ffi.call` arguments). Related converters: `enum_from_int` / `float_from_int` take int/bool CData only; `int_from_float` takes float CData only; `ptr_from_int` takes integer CData only. Read C strings back with `mana.ffi.string_from_arr` / `mana.ffi.string_from_ptr`.
+- `mana.ffi.NULL` - the explicit null pointer sentinel (a `void *` cdata whose address is null). Lua `nil` is **not** accepted as a null pointer; pass `mana.ffi.NULL` (or `mana.ffi.ptr_cast(ptr_ct, mana.ffi.NULL)` for a typed null).
+- `mana.ffi.struct_from_table` / `mana.ffi.union_from_table` / `mana.ffi.arr_from_table` / `mana.ffi.vec_from_table` - allocate an aggregate and initialise it from a Lua table. Use these when you need a table-shaped initializer.
+- `mana.ffi.struct_new_index` / `mana.ffi.union_new_index` / `mana.ffi.arr_new_index` / `mana.ffi.vec_new_index` - write a field or element of an existing aggregate; the value must be CData (integer/float/pointer/aggregate cdata as appropriate).
+- `mana.ffi.ptr_new_deref(ptr, cd)` - store through a pointer cdata (`*ptr = cd`); `cd` must be CData. For an existing scalar cdata `x`, use `mana.ffi.ptr_new_deref(mana.ffi.address_of(x), boxed_value)`.
+- `mana.ffi.struct_index` / `mana.ffi.union_index` / `mana.ffi.arr_index` / `mana.ffi.vec_index` / `mana.ffi.ptr_deref` - read a field, element, or pointed-to value as cdata.
+- `mana.ffi.table_from_struct` / `mana.ffi.table_from_union` / `mana.ffi.table_from_arr` / `mana.ffi.table_from_vec` - convert aggregate cdata back to a Lua table.
+- `mana.ffi.number_from_int(cd)` - convert a scalar int/bool CData into a Lua number/integer.
+- `mana.ffi.number_from_float(cd)` - convert a scalar float CData into a Lua number.
+- `mana.ffi.bool_from_int(cd)` - convert a scalar int (0/1) or bool CData into a Lua boolean.
+- `mana.ffi.bool_from_float(cd)` - convert a scalar float CData that holds exactly 0.0 or 1.0 into a Lua boolean.
+- `mana.ffi.nil_from_nullptr(cd)` - convert a null pointer CData into Lua `nil`.
 Aggregates are not converted here; use the `tablefrom*` helpers.
-- `ffi.call(fn, ...)` - invoke a C function; every argument must already be cdata. Returns cdata for non-void results.
+- `mana.ffi.call(fn, ...)` - invoke a C function; every argument must already be cdata. Returns cdata for non-void results. Snapshots libc `errno` after the call.
+- `mana.ffi.errno([n])` - read the mana errno snapshot (refreshes from libc on get), or set snapshot and libc to `n` and return the previous value. Prefer this over reading `__errno_location` by hand.
+- `mana.ffi.ctype(ns, type_str)` - resolve a type string in namespace `ns`. Equivalent spellings are interned (see **CType interning**).
 
 ### Variable-length arrays (VLA)
 
-Variable-length arrays use incomplete array types (`T[]`, not `T[?]`). The element count is supplied only at allocation time via `ffi.cdata`:
+Variable-length arrays use incomplete array types (`T[]`, not `T[?]`). The element count is supplied only at allocation time via `mana.ffi.cdata`:
 
 ```lua
-local vla_t = ffi.ctype("libc", "int[]")   -- incomplete array type
+local vla_t = mana.ffi.ctype("libc", "int[]")   -- incomplete array type
 local n = 16
-local arr = ffi.cdata(vla_t, n)            -- allocates n elements; length stored on the cdata
-print(ffi.runtime_size_of(arr))                    -- 16 * sizeof(int)
-print(ffi.static_size_of(vla_t))                  -- 0 (type is still incomplete)
-local info = ffi.runtime_type_info(arr)
+local arr = mana.ffi.cdata(vla_t, n)            -- allocates n elements; length stored on the cdata
+print(mana.ffi.runtime_size_of(arr))                    -- 16 * sizeof(int)
+print(mana.ffi.static_size_of(vla_t))                  -- 0 (type is still incomplete)
+local info = mana.ffi.runtime_type_info(arr)
 -- info.length reflects the runtime length for this cdata
 ```
 
-Alternatively, `ffi.arr_from_table` on an incomplete array type sizes the array from the table length:
+Alternatively, `mana.ffi.arr_from_table` on an incomplete array type sizes the array from the table length:
 
 ```lua
-local arr = ffi.arr_from_table(vla_t, { 1, 2, 3, 4 })
+local arr = mana.ffi.arr_from_table(vla_t, { 1, 2, 3, 4 })
 ```
 
 Multi-dimensional incomplete outer dimensions work the same way:
 
 ```lua
-local row_vla_t = ffi.ctype("libc", "int[][10]")  -- VLA of int[10]
-local rows = ffi.cdata(row_vla_t, 3)              -- 3 rows
-print(ffi.runtime_size_of(rows))                           -- 3 * 10 * sizeof(int)
-print(#ffi.arr_index(rows, 0))                     -- 10 (inner fixed array)
-print(ffi.runtime_size_of(ffi.arr_index(rows, 0)))          -- 10 * sizeof(int)
+local row_vla_t = mana.ffi.ctype("libc", "int[][10]")  -- VLA of int[10]
+local rows = mana.ffi.cdata(row_vla_t, 3)              -- 3 rows
+print(mana.ffi.runtime_size_of(rows))                           -- 3 * 10 * sizeof(int)
+print(#mana.ffi.arr_index(rows, 0))                     -- 10 (inner fixed array)
+print(mana.ffi.runtime_size_of(mana.ffi.arr_index(rows, 0)))          -- 10 * sizeof(int)
 ```
 
 Fixed multi-dimensional arrays do not need a length argument:
 
 ```lua
-local mat_t = ffi.ctype("libc", "uint8_t[4][8]")
-local mat = ffi.cdata(mat_t)
-print(ffi.runtime_size_of(mat))  -- 32
+local mat_t = mana.ffi.ctype("libc", "uint8_t[4][8]")
+local mat = mana.ffi.cdata(mat_t)
+print(mana.ffi.runtime_size_of(mat))  -- 32
 ```
 
 ### Variable-length structs (VLS)
 
-A struct whose last member is an incomplete array (`T data[]`) is allocated with the same `ffi.cdata(ctype, nelem)` form. `nelem` sizes the flexible tail:
+A struct whose last member is an incomplete array (`T data[]`) is allocated with the same `mana.ffi.cdata(ctype, nelem)` form. `nelem` sizes the flexible tail:
 
 ```lua
-ffi.cdef("ns", [[
+mana.ffi.cdef("ns", [[
   typedef struct {
     int len;
     int data[];
   } flex_t;
 ]])
-local flex_t = ffi.ctype("ns", "flex_t")
-local s = ffi.cdata(flex_t, 10)     -- prefix + 10 ints for data[]
-print(ffi.runtime_size_of(s))               -- offset(data) + 10*sizeof(int)
-print(ffi.static_size_of(flex_t))          -- prefix only (incomplete struct size)
-local data = ffi.struct_index(s, "data")    -- incomplete array view with runtime length
-print(ffi.runtime_type_info(s).flex_length) -- 10
+local flex_t = mana.ffi.ctype("ns", "flex_t")
+local s = mana.ffi.cdata(flex_t, 10)     -- prefix + 10 ints for data[]
+print(mana.ffi.runtime_size_of(s))               -- offset(data) + 10*sizeof(int)
+print(mana.ffi.static_size_of(flex_t))          -- prefix only (incomplete struct size)
+local data = mana.ffi.struct_index(s, "data")    -- incomplete array view with runtime length
+print(mana.ffi.runtime_type_info(s).flex_length) -- 10
 ```
 
 A fixed-size array whose length is only known at runtime can still be expressed by building the declaration string:
 
 ```lua
 local n = 16
-local arr_t = ffi.ctype("libc", "int[" .. tostring(n) .. "]")
-local arr = ffi.cdata(arr_t)  -- fixed type; no nelem argument
+local arr_t = mana.ffi.ctype("libc", "int[" .. tostring(n) .. "]")
+local arr = mana.ffi.cdata(arr_t)  -- fixed type; no nelem argument
 ```
 
-### Metatypes (`ffi.metatype` / `ffi.metakind` / `ffi.clear_metatype`)
+### Metatypes (`mana.ffi.metatype` / `mana.ffi.metakind` / `mana.ffi.clear_metatype`)
 
 Associate a Lua metatable with cdata so that metamethods (`__index`, `__tostring`, arithmetic operators, ...) can be defined in Lua.
 
 ```lua
-local Point = ffi.ctype("libc", "struct Point")
+local Point = mana.ffi.ctype("libc", "struct Point")
 -- exact type
-ffi.metatype(Point, {
+mana.ffi.metatype(Point, {
   __tostring = function(p)
-    return string.format("Point(%d, %d)", ffi.struct_index(p, "x"), ffi.struct_index(p, "y"))
+    return string.format("Point(%d, %d)", mana.ffi.struct_index(p, "x"), mana.ffi.struct_index(p, "y"))
   end,
 })
 
 -- clear exact association
-ffi.clear_metatype(Point)
+mana.ffi.clear_metatype(Point)
 
 -- predicate: every matching type (first-match-wins after exact CType metatable)
-ffi.metakind(function(ct) return true end, {
+mana.ffi.metakind(function(ct) return true end, {
   __tostring = function(cd) return "cdata" end,
 })
-ffi.metakind(function(ct)
-  return ffi.static_type_info(ct).kind == "pointer"
+mana.ffi.metakind(function(ct)
+  return mana.ffi.static_type_info(ct).kind == "pointer"
 end, { __tostring = function(cd) return "ptr" end })
 ```
 
-A metatype may define `__gc`. When a cdata is collected and has **no** per-object finalizer from `ffi.gc`, the runtime looks up `__gc` on the exact CType metatable (then predicates) and calls it with the cdata as its single argument. This is the type-level counterpart of `ffi.gc`.
+A metatype may define `__gc`. When a cdata is collected and has **no** per-object finalizer from `mana.ffi.gc`, the runtime looks up `__gc` on the exact CType metatable (then predicates) and calls it with the cdata as its single argument. This is the type-level counterpart of `mana.ffi.gc`.
 
-### Finalisers (`ffi.gc` / `ffi.clear_gc`)
+### Finalisers (`mana.ffi.gc` / `mana.ffi.clear_gc`)
 
 ```lua
-local p = ffi.gc(ffi.C.libc.malloc(n), ffi.C.libc.free)
+local p = mana.ffi.gc(mana.ffi.C.libc.malloc(n), mana.ffi.C.libc.free)
 ```
 
-`ffi.gc(cdata, finalizer)` associates a **C** function or function-pointer cdata finalizer with a cdata object and returns the same cdata. Lua functions are not accepted; convert them with `ffi.callback` first. Use `ffi.clear_gc(p)` to clear an existing association, e.g. before an explicit free.
+`mana.ffi.gc(cdata, finalizer)` associates a **C** function or function-pointer cdata finalizer with a cdata object and returns the same cdata. Lua functions are not accepted; convert them with `mana.ffi.callback` first. Use `mana.ffi.clear_gc(p)` to clear an existing association, e.g. before an explicit free.
 
-**Precedence:** if a cdata has a per-object `ffi.gc` finalizer, that runs exclusively and the metatype `__gc` is skipped for that instance. Otherwise the metatype `__gc` (exact or predicate) is used when present.
+**Precedence:** if a cdata has a per-object `mana.ffi.gc` finalizer, that runs exclusively and the metatype `__gc` is skipped for that instance. Otherwise the metatype `__gc` (exact or predicate) is used when present.
 
 ### Vararg functions
 
-Calling a C function declared with a trailing `...` is supported. Every argument (fixed and variadic) must be a cdata. Aggregates are rejected; pass their address with `ffi.address_of` if needed. Narrow integers, `float` and `bool` are **not** silently widened - create the exact type the callee expects:
+Calling a C function declared with a trailing `...` is supported. Every argument (fixed and variadic) must be a cdata. Aggregates are rejected; pass their address with `mana.ffi.address_of` if needed. Narrow integers, `float` and `bool` are **not** silently widened - create the exact type the callee expects:
 
 ```lua
-ffi.namespace("libc")
-ffi.cdef("libc", [[ int printf(const char *fmt, ...); ]])
-ffi.bind("libc")
+mana.ffi.namespace("libc")
+mana.ffi.cdef("libc", [[ int printf(const char *fmt, ...); ]])
+mana.ffi.bind("libc")
 
-local int_t = ffi.ctype("libc", "int")
-local double_t = ffi.ctype("libc", "double")
+local int_t = mana.ffi.ctype("libc", "int")
+local double_t = mana.ffi.ctype("libc", "double")
 
-local i = ffi.int_cast(int_t, 42)
-local d = ffi.float_cast(double_t, 3.14)
+local i = mana.ffi.int_cast(int_t, 42)
+local d = mana.ffi.float_cast(double_t, 3.14)
 
 local fmt = "%d %f\n"
 local n = #fmt + 1
-local char_arr = ffi.ctype("libc", "char[" .. tostring(n) .. "]")
-local char_t = ffi.ctype("libc", "char")
-local buf = ffi.cdata(char_arr)
+local char_arr = mana.ffi.ctype("libc", "char[" .. tostring(n) .. "]")
+local char_t = mana.ffi.ctype("libc", "char")
+local buf = mana.ffi.cdata(char_arr)
 for i = 1, #fmt do
-  ffi.arr_new_index(buf, i - 1, ffi.int_cast(char_t, string.byte(fmt, i)))
+  mana.ffi.arr_new_index(buf, i - 1, mana.ffi.int_cast(char_t, string.byte(fmt, i)))
 end
-ffi.arr_new_index(buf, #fmt, ffi.int_cast(char_t, 0))
+mana.ffi.arr_new_index(buf, #fmt, mana.ffi.int_cast(char_t, 0))
 
-ffi.call(ffi.C.libc.printf, ffi.address_of(buf), i, d)
+mana.ffi.call(mana.ffi.C.libc.printf, mana.ffi.address_of(buf), i, d)
 ```
+
+### CType interning
+
+Successful `mana.ffi.ctype(ns, type_str)` results are interned in the namespace
+`defs` map. A second request with an equivalent type string is a HashMap lookup
+instead of another C frontend compile.
+
+Type strings are normalised before lookup and storage:
+
+- leading/trailing whitespace is stripped,
+- runs of whitespace between keywords collapse to a single space
+  (`unsigned  long` ->  `unsigned long`),
+- spaces adjacent to declarator punctuation are removed
+  (`int *`, `int*`, and ` int  * ` all map to `int*`).
+
+`cdef` already populates the same map. Nested child type nodes created during
+translation are owned with the root and force-freed when the namespace is
+destroyed.
+
+### errno
+
+After a managed foreign call (`mana.ffi.call`), mana snapshots libc `errno` into
+a thread-local value and re-publishes it after post-call cleanup (temporary
+arenas, return cdata allocation, Lua stack push). Host allocations such as
+`allocAligned` save and restore the live libc value so observers of either
+`mana.ffi.errno` or `*__errno_location()` keep seeing the post-call status
+across mana-driven work.
+
+```lua
+-- Preferred API (LuaJIT-style)
+local e = mana.ffi.errno()       -- read (refreshes from libc if you wrote via __errno_location)
+local prev = mana.ffi.errno(22)  -- set snapshot + libc; returns previous value
+
+-- Failing call + observe
+local fd = mana.ffi.call(mana.ffi.C.libc.open, path_cd, flags_cd)
+if mana.ffi.number_from_int(fd) < 0 then
+  io.stderr:write("open failed, errno=" .. tostring(mana.ffi.errno()) .. "\n")
+end
+```
+
+The Lua VM allocator is **not** wrapped. Pure Lua activity (table growth, GC,
+string work) that never re-enters mana can still overwrite libc `errno`. Prefer
+`mana.ffi.errno()` and read it before long stretches of pure Lua, or re-enter
+mana (another `call` / `cdata` / `errno`) so the snapshot is published again.
+The `lj.lua` compatibility layer routes `ffi.errno` to this API when present.
 
 ### Limitations (current)
 
 - Variadic callbacks are rejected.
 - `va_list` / `__builtin_va_list` is a first-class type (`kind == "va_list"`).
-  Obtain it with `ffi.ctype(ns, "va_list")` or via declarations that use stdarg.
+  Obtain it with `mana.ffi.ctype(ns, "va_list")` or via declarations that use stdarg.
   Callbacks and ordinary calls can receive/pass `va_list` cdata; the ABI object
   is copied into the callback arena when delivered to Lua. Full `va_arg` /
   `va_start` helpers are not yet exposed - pass the cdata through to C helpers
   such as `vsnprintf`.
 - Recursive / mutually-recursive C types share internal type nodes. A `CType` userdata is a handle to a live node, not an independent deep copy. Consequently:
-  - `ffi.metatype` applied to a type affects every cdata of that type,
+  - `mana.ffi.metatype` applied to a type affects every cdata of that type,
   - two `CType` values that refer to the same node compare equal with `==`.
 - Treat `CType` as an opaque handle.
+- Pure Lua frealloc is not errno-preserving; see **errno** above.
 
 ---
 
@@ -456,7 +579,7 @@ ffi.call(ffi.C.libc.printf, ffi.address_of(buf), i, d)
 
 ### Safe resource lifetimes
 
-Because tasks run concurrently, any resource obtained from C (file descriptors, `malloc` blocks, library handles) must be released by the same task that acquired it, or protected by a mutex and a well-defined ownership protocol. Prefer `ffi.gc(ptr, finalizer)` so the Lua GC runs the finalizer when the cdata becomes unreachable. Explicit acquire/release remains valid when lifetimes cross task boundaries.
+Because tasks run concurrently, any resource obtained from C (file descriptors, `malloc` blocks, library handles) must be released by the same task that acquired it, or protected by a mutex and a well-defined ownership protocol. Prefer `mana.ffi.gc(ptr, finalizer)` so the Lua GC runs the finalizer when the cdata becomes unreachable. Explicit acquire/release remains valid when lifetimes cross task boundaries.
 
 ### Sharing data without races
 
@@ -474,144 +597,150 @@ Teal support is planned. Keep the same `build:` / `run:` naming convention. Once
 
 | Function | Purpose |
 |----------|---------|
-| `newCustomTask(name, fn, build_data)` | Declare a custom task |
-| `newDockerRestTask(name, api_version, path, method, body)` | Declare a Docker REST task |
-| `newDockerBuildkitTask(name, api_version, context, tag, body)` | Declare a BuildKit image-build task |
-| `newMutex(name)` | Create a named mutex |
-| `taskDependsOn(dependent, dependency)` | Add a dependency edge |
-| `ffi.bind(ns)` | Bind a namespace to the process default symbol search (dlopen(null)) |
-| `ffi.load(ns, path)` | Load a dynamic library from an explicit path into a previously declared namespace |
+| `mana.build.add_custom_task(fn, build_data)` | Declare a custom task; returns `Task` |
+| `mana.build.add_docker_rest_task(api_version, path, method, body)` | Declare a Docker REST task; returns `Task` |
+| `mana.build.add_docker_buildkit_task(api_version, context, tag, body)` | Declare a BuildKit image-build task; returns `Task` |
+| `mana.build.add_mutex()` | Create a mutex; returns `Mutex` |
+| `Task:depends_on(parent)` | Add a hard dependency edge |
+| `Task:runs_after(parent)` | Add a soft dependency edge |
+| `Task.output` | JSON result of the task (or `JSON_NULL`) |
+| `Task.status` | `"ok"` / `"failed"` / `"skipped"` / ... |
+| `Task.error_id` | Error name when failed/skipped, else `nil` |
+| `Task.id` | Internal id (reports / debug) |
 
 ### Run-context only
 
 | Function | Purpose |
 |----------|---------|
-| `dockerRest(api_version, path, method, body)` | Immediate Docker REST call |
-| `dockerBuildkit(api_version, context, tag, body)` | Immediate BuildKit build |
-| `lockMutex(name)` | Acquire a mutex |
-| `unlockMutex(name)` | Release a mutex |
+| `mana.run.call_docker_rest(api_version, path, method, body)` | Immediate Docker REST call |
+| `mana.run.call_docker_buildkit(api_version, context, tag, body)` | Immediate BuildKit build |
+| `Mutex:lock()` | Acquire a mutex |
+| `Mutex:unlock()` | Release a mutex |
 
 ### Both contexts (selected)
 
-Logging helpers (where exposed), the whole `ffi.*` surface (with the usual caveats about global state), and ordinary Lua standard libraries.
+Logging helpers (where exposed), the whole `mana.ffi.*` surface (with the usual caveats about global state), and ordinary Lua standard libraries.
 
-Selected `ffi.*` functions:
+Selected `mana.ffi.*` functions:
 
 | Function | Purpose |
 |----------|---------|
-| `ffi.abi(param)` | Query ABI properties (`"32bit"`, `"64bit"`, `"le"`, `"be"`, `"fpu"`, `"softfp"`, `"hardfp"`, `"eabi"`, `"win"`) |
-| `ffi.address_of(cd)` | Take the address of a cdata (no array decay) |
-| `ffi.align_of(ct)` | Alignment in bytes |
-| `ffi.arr_from_table(ct, tbl)` | Allocate an array cdata and initialise it from a Lua table |
-| `ffi.arr_index(cd, index)` | Read an array element as cdata |
-| `ffi.arr_new_index(cd, index, cd)` | Write an array element; `cd` must be CData (no plain Lua numbers/strings/tables) |
-| `ffi.arr_splat(ct, scalar_cd)` | Allocate an array CData of type `ct` with every element set from scalar CData of the element type |
-| `ffi.bit_cast(ct, cdata)` | Same-size bit reinterpret |
-| `ffi.bool_from_int(cd)` | Convert scalar int(0/1)/bool cdata to a Lua boolean |
-| `ffi.bool_from_float(cd)` | Convert scalar float (0.0/1.0) cdata to a Lua boolean |
-| `ffi.call(fn, ...)` | Call a C function (all args must be cdata) |
-| `ffi.callback(fn_ct, lua_fn)` | Create a C callback from a Lua function |
-| `ffi.cdata(ct[, nelem])` | Allocate zero-filled cdata; for VLA (`T[]`) / VLS the optional `nelem` is the element count |
-| `ffi.cdef(ns, decls)` | Parse C declarations into the namespace |
-| `ffi.clear_gc(cd)` | Clear any per-object finalizer on a cdata |
-| `ffi.clear_metatype(ct)` | Clear the exact CType metatable association |
-| `ffi.ctype(ns, decl)` | Obtain a `CType` handle from a declaration string |
-| `ffi.enum_from_int(enum_ct, value)` | Integer -> enum; `value` must be scalar int/bool CData (not a Lua number/boolean, not enum CData) |
-| `ffi.float_cast(ct, value)` | Floating-point conversion; `value` is a Lua number or scalar float CData only; result is CData suitable for `*_new_index` / `ptr_new_deref` / `ffi.call` |
-| `ffi.float_from_int(float_ct, value)` | Integer -> float; `value` must be scalar int/bool CData (not a Lua number/boolean, not enum CData) |
-| `ffi.gc(cd, c_fn_cd)` | Associate a C function / function-pointer CData finalizer with a cdata |
-| `ffi.int64_add(a, b)` | Signed 64-bit add (wrap); operands: matching `int64_t` / `long long` cdata only (no Lua numbers) |
-| `ffi.int64_band(a, b)` | Signed 64-bit bitwise AND; operands: matching `int64_t` / `long long` cdata only |
-| `ffi.int64_bnot(a)` | Signed 64-bit bitwise NOT; operand: matching `int64_t` / `long long` cdata only |
-| `ffi.int64_bor(a, b)` | Signed 64-bit bitwise OR; operands: matching `int64_t` / `long long` cdata only |
-| `ffi.int64_bxor(a, b)` | Signed 64-bit bitwise XOR; operands: matching `int64_t` / `long long` cdata only |
-| `ffi.int64_div(a, b)` | Signed 64-bit divide toward zero; error on divide-by-zero; operands: matching `int64_t` / `long long` cdata only |
-| `ffi.int64_eq(a, b)` | Signed 64-bit equality -> Lua boolean; operands: matching `int64_t` / `long long` cdata only |
-| `ffi.int64_le(a, b)` | Signed 64-bit less-or-equal -> Lua boolean; operands: matching `int64_t` / `long long` cdata only |
-| `ffi.int64_lt(a, b)` | Signed 64-bit less-than -> Lua boolean; operands: matching `int64_t` / `long long` cdata only |
-| `ffi.int64_mod(a, b)` | Signed 64-bit remainder (C99 sign-of-dividend); error on divide-by-zero; operands: matching `int64_t` / `long long` cdata only |
-| `ffi.int64_mul(a, b)` | Signed 64-bit multiply (wrap); operands: matching `int64_t` / `long long` cdata only |
-| `ffi.int64_pow(a, b)` | Signed 64-bit integer power (wrap); error on negative exponent; operands: matching `int64_t` / `long long` cdata only |
-| `ffi.int64_shl(a, b)` | Signed 64-bit left shift (count mod 64); operands: matching `int64_t` / `long long` cdata only |
-| `ffi.int64_shr(a, b)` | Signed 64-bit arithmetic right shift (count mod 64); operands: matching `int64_t` / `long long` cdata only |
-| `ffi.int64_sub(a, b)` | Signed 64-bit subtract (wrap); operands: matching `int64_t` / `long long` cdata only |
-| `ffi.int64_unm(a)` | Signed 64-bit unary minus (wrap; `INT64_MIN` stays `INT64_MIN`); operand: matching `int64_t` / `long long` cdata only |
-| `ffi.int_cast(ct, value)` | Integer / bool conversion; `value` is a Lua number, Lua boolean, or scalar int/bool CData (not enum CData); result is CData suitable for `*_new_index` / `ptr_new_deref` / `ffi.call` |
-| `ffi.int_from_enum(enum_cd)` | Enum -> tag integer |
-| `ffi.int_from_float(int_ct, value)` | Float -> integer; `value` must be scalar float CData (not a Lua number) |
-| `ffi.int_from_ptr(int_ct, value)` | Pointer -> integer address |
-| `ffi.is_cdata(x)` | Predicate: is `x` a CData userdata? |
-| `ffi.is_ctype(x)` | Predicate: is `x` a CType userdata? |
-| `ffi.metakind(pred, mt)` | Attach a Lua metatable via a predicate function (first-match-wins) |
-| `ffi.metatype(ct, mt)` | Attach a Lua metatable to an exact CType |
-| `ffi.namespace(name)` | Create a logical namespace for types and symbols |
-| `ffi.nil_from_nullptr(cd)` | Convert a null pointer cdata to Lua nil |
-| `ffi.NULL` | Explicit null `void *` cdata sentinel (Lua `nil` is not a null pointer) |
-| `ffi.number_from_int(cd)` | Convert scalar int/bool cdata to a Lua number |
-| `ffi.number_from_float(cd)` | Convert scalar float cdata to a Lua number |
-| `ffi.offset_of(ct, field)` | Byte offset of a struct/union field |
-| `ffi.ptr_add(ptr_cd, n)` | Pointer + integer (scaled by element size; `void*` is byte-oriented) |
-| `ffi.ptr_cast(ptr_ct, value)` | Pointer reinterpret only (pointer/null/func cdata or lightuserdata); use `ffi.NULL` for null |
-| `ffi.ptr_deref(cd)` | Dereference a pointer cdata (read) |
-| `ffi.ptr_new_deref(ptr_cd, cd)` | Write through a pointer cdata (store into `*ptr_cd`); `cd` must be CData |
-| `ffi.ptr_diff(ptr_a, ptr_b)` | Element difference `(a - b) / sizeof(*a)` as a Lua integer |
-| `ffi.ptr_eq(ptr_a, ptr_b)` | Pointer address equality |
-| `ffi.ptr_from_int(ptr_ct, value)` | Integer address -> pointer; `value` must be integer CData (not a Lua number, not enum CData) |
-| `ffi.ptr_le(ptr_a, ptr_b)` | Pointer address less-or-equal (compatible pointees or `void*`) |
-| `ffi.ptr_lt(ptr_a, ptr_b)` | Pointer address less-than (compatible pointees or `void*`) |
-| `ffi.ptr_sub(ptr_cd, n)` | Pointer - integer (scaled by element size) |
-| `ffi.runtime_size_of(cd)` | Runtime size of a CData object in bytes (VLA/VLS length included) |
-| `ffi.runtime_type_info(cd)` | Diagnostic table for a CData (runtime length / flex_length for VLA/VLS) |
-| `ffi.static_size_of(ct)` | Static size of a CType in bytes (0 for incomplete arrays / VLS prefix) |
-| `ffi.static_type_info(ct)` | Diagnostic table describing a CType |
-| `ffi.string_from_arr(arr[, len])` | Read a Lua string from a char/u8 array CData |
-| `ffi.string_from_ptr(ptr[, len])` | Read a Lua string from a pointer CData or NULL |
-| `ffi.struct_from_table(ct, tbl)` | Allocate a struct cdata and initialise it from a Lua table |
-| `ffi.struct_index(cd, name)` | Read a struct field as cdata |
-| `ffi.struct_new_index(cd, name, cd)` | Write a struct field; `cd` must be CData (use `struct_from_table` for nested aggregates) |
-| `ffi.struct_splat(ct, byte)` | Allocate a struct CData of type `ct` with storage byte-filled from a Lua number |
-| `ffi.table_from_arr(cd)` | Convert an array cdata to a Lua table (0-based keys) |
-| `ffi.table_from_struct(cd)` | Convert a struct cdata to a Lua table (field names as keys) |
-| `ffi.table_from_union(cd)` | Convert a union cdata to a Lua table |
-| `ffi.table_from_vec(cd)` | Convert a vector cdata to a Lua table (0-based keys) |
-| `ffi.type_of(cd)` | `CType` of an existing cdata |
-| `ffi.uint64_add(a, b)` | Unsigned 64-bit add (mod 2⁶⁴); operands: matching `uint64_t` / `unsigned long long` cdata only (no Lua numbers) |
-| `ffi.uint64_band(a, b)` | Unsigned 64-bit bitwise AND; operands: matching `uint64_t` / `unsigned long long` cdata only |
-| `ffi.uint64_bnot(a)` | Unsigned 64-bit bitwise NOT; operand: matching `uint64_t` / `unsigned long long` cdata only |
-| `ffi.uint64_bor(a, b)` | Unsigned 64-bit bitwise OR; operands: matching `uint64_t` / `unsigned long long` cdata only |
-| `ffi.uint64_bxor(a, b)` | Unsigned 64-bit bitwise XOR; operands: matching `uint64_t` / `unsigned long long` cdata only |
-| `ffi.uint64_div(a, b)` | Unsigned 64-bit divide; error on divide-by-zero; operands: matching `uint64_t` / `unsigned long long` cdata only |
-| `ffi.uint64_eq(a, b)` | Unsigned 64-bit equality -> Lua boolean; operands: matching `uint64_t` / `unsigned long long` cdata only |
-| `ffi.uint64_le(a, b)` | Unsigned 64-bit less-or-equal -> Lua boolean; operands: matching `uint64_t` / `unsigned long long` cdata only |
-| `ffi.uint64_lt(a, b)` | Unsigned 64-bit less-than -> Lua boolean; operands: matching `uint64_t` / `unsigned long long` cdata only |
-| `ffi.uint64_mod(a, b)` | Unsigned 64-bit remainder; error on divide-by-zero; operands: matching `uint64_t` / `unsigned long long` cdata only |
-| `ffi.uint64_mul(a, b)` | Unsigned 64-bit multiply (mod 2⁶⁴); operands: matching `uint64_t` / `unsigned long long` cdata only |
-| `ffi.uint64_pow(a, b)` | Unsigned 64-bit integer power (mod 2⁶⁴); operands: matching `uint64_t` / `unsigned long long` cdata only |
-| `ffi.uint64_shl(a, b)` | Unsigned 64-bit left shift (count mod 64); operands: matching `uint64_t` / `unsigned long long` cdata only |
-| `ffi.uint64_shr(a, b)` | Unsigned 64-bit logical right shift (count mod 64); operands: matching `uint64_t` / `unsigned long long` cdata only |
-| `ffi.uint64_sub(a, b)` | Unsigned 64-bit subtract (mod 2⁶⁴); operands: matching `uint64_t` / `unsigned long long` cdata only |
-| `ffi.uint64_unm(a)` | Unsigned 64-bit two's-complement negation (mod 2⁶⁴); operand: matching `uint64_t` / `unsigned long long` cdata only |
-| `ffi.union_from_table(ct, tbl)` | Allocate a union cdata and initialise it from a Lua table |
-| `ffi.union_index(cd, name)` | Read a union field as cdata |
-| `ffi.union_new_index(cd, name, cd)` | Write a union field; `cd` must be CData |
-| `ffi.union_splat(ct, byte)` | Allocate a union CData of type `ct` with storage byte-filled from a Lua number |
-| `ffi.vec_add(a, b)` | Element-wise vector add; both operands must be same-length vector cdata (no scalar splat) |
-| `ffi.vec_band(a, b)` | Element-wise vector bitwise AND (integer lanes only); both operands same-length vector cdata |
-| `ffi.vec_bnot(a)` | Element-wise vector bitwise NOT (integer lanes only) |
-| `ffi.vec_bor(a, b)` | Element-wise vector bitwise OR (integer lanes only); both operands same-length vector cdata |
-| `ffi.vec_bxor(a, b)` | Element-wise vector bitwise XOR (integer lanes only); both operands same-length vector cdata |
-| `ffi.vec_div(a, b)` | Element-wise vector divide; error on divide-by-zero; both operands same-length vector cdata |
-| `ffi.vec_from_table(ct, tbl)` | Allocate a vector cdata and initialise it from a Lua table |
-| `ffi.vec_index(cd, index)` | Read a vector element as cdata |
-| `ffi.vec_mod(a, b)` | Element-wise vector remainder; error on divide-by-zero; both operands same-length vector cdata |
-| `ffi.vec_mul(a, b)` | Element-wise vector multiply; both operands same-length vector cdata |
-| `ffi.vec_new_index(cd, index, cd)` | Write a vector lane; `cd` must be CData |
-| `ffi.vec_pow(a, b)` | Element-wise vector integer/float power; integer path errors on negative exponent; both operands same-length vector cdata |
-| `ffi.vec_shl(a, b)` | Element-wise vector left shift (integer lanes; count mod 64); both operands same-length vector cdata |
-| `ffi.vec_shr(a, b)` | Element-wise vector right shift (integer lanes; arithmetic for signed, logical for unsigned; count mod 64); both operands same-length vector cdata |
-| `ffi.vec_splat(ct, scalar_cd)` | Allocate a vector CData of type `ct` with every lane set from scalar CData of the element type |
-| `ffi.vec_sub(a, b)` | Element-wise vector subtract; both operands same-length vector cdata |
-| `ffi.vec_unm(a)` | Element-wise vector unary minus |
+| `mana.ffi.abi(param)` | Query ABI properties (`"32bit"`, `"64bit"`, `"le"`, `"be"`, `"fpu"`, `"softfp"`, `"hardfp"`, `"eabi"`, `"win"`) |
+| `mana.ffi.address_of(cd)` | Take the address of a cdata (no array decay) |
+| `mana.ffi.align_of(ct)` | Alignment in bytes |
+| `mana.ffi.arr_from_table(ct, tbl)` | Allocate an array cdata and initialise it from a Lua table |
+| `mana.ffi.arr_index(cd, index)` | Read an array element as cdata |
+| `mana.ffi.arr_new_index(cd, index, cd)` | Write an array element; `cd` must be CData (no plain Lua numbers/strings/tables) |
+| `mana.ffi.arr_splat(ct, scalar_cd)` | Allocate an array CData of type `ct` with every element set from scalar CData of the element type |
+| `mana.ffi.bind(ns)` | Bind a namespace to the process default symbol search (dlopen(null)) |
+| `mana.ffi.bit_cast(ct, cdata)` | Same-size bit reinterpret |
+| `mana.ffi.bool_from_int(cd)` | Convert scalar int(0/1)/bool cdata to a Lua boolean |
+| `mana.ffi.bool_from_float(cd)` | Convert scalar float (0.0/1.0) cdata to a Lua boolean |
+| `mana.ffi.call(fn, ...)` | Call a C function (all args must be cdata) |
+| `mana.ffi.callback(fn_ct, lua_fn)` | Create a C callback from a Lua function |
+| `mana.ffi.cdata(ct[, nelem])` | Allocate zero-filled cdata; for VLA (`T[]`) / VLS the optional `nelem` is the element count |
+| `mana.ffi.cdef(ns, decls)` | Parse C declarations into the namespace |
+| `mana.ffi.clear_gc(cd)` | Clear any per-object finalizer on a cdata |
+| `mana.ffi.clear_metatype(ct)` | Clear the exact CType metatable association |
+| `mana.ffi.ctype(ns, decl)` | Obtain a `CType` handle from a declaration string |
+| `mana.ffi.enum_from_int(enum_ct, value)` | Integer -> enum; `value` must be scalar int/bool CData (not a Lua number/boolean, not enum CData) |
+| `mana.ffi.errno([n])` | Read (or set) the mana errno snapshot; mirrors libc. Returns current / previous integer. Preferred over raw `__errno_location` |
+| `mana.ffi.float_cast(ct, value)` | Floating-point conversion; `value` is a Lua number or scalar float CData only; result is CData suitable for `*_new_index` / `ptr_new_deref` / `mana.ffi.call` |
+| `mana.ffi.float_from_int(float_ct, value)` | Integer -> float; `value` must be scalar int/bool CData (not a Lua number/boolean, not enum CData) |
+| `mana.ffi.gc(cd, c_fn_cd)` | Associate a C function / function-pointer CData finalizer with a cdata |
+| `mana.ffi.int64_add(a, b)` | Signed 64-bit add (wrap); operands: matching `int64_t` / `long long` cdata only (no Lua numbers) |
+| `mana.ffi.int64_band(a, b)` | Signed 64-bit bitwise AND; operands: matching `int64_t` / `long long` cdata only |
+| `mana.ffi.int64_bnot(a)` | Signed 64-bit bitwise NOT; operand: matching `int64_t` / `long long` cdata only |
+| `mana.ffi.int64_bor(a, b)` | Signed 64-bit bitwise OR; operands: matching `int64_t` / `long long` cdata only |
+| `mana.ffi.int64_bxor(a, b)` | Signed 64-bit bitwise XOR; operands: matching `int64_t` / `long long` cdata only |
+| `mana.ffi.int64_div(a, b)` | Signed 64-bit divide toward zero; error on divide-by-zero; operands: matching `int64_t` / `long long` cdata only |
+| `mana.ffi.int64_eq(a, b)` | Signed 64-bit equality -> Lua boolean; operands: matching `int64_t` / `long long` cdata only |
+| `mana.ffi.int64_le(a, b)` | Signed 64-bit less-or-equal -> Lua boolean; operands: matching `int64_t` / `long long` cdata only |
+| `mana.ffi.int64_lt(a, b)` | Signed 64-bit less-than -> Lua boolean; operands: matching `int64_t` / `long long` cdata only |
+| `mana.ffi.int64_mod(a, b)` | Signed 64-bit remainder (C99 sign-of-dividend); error on divide-by-zero; operands: matching `int64_t` / `long long` cdata only |
+| `mana.ffi.int64_mul(a, b)` | Signed 64-bit multiply (wrap); operands: matching `int64_t` / `long long` cdata only |
+| `mana.ffi.int64_pow(a, b)` | Signed 64-bit integer power (wrap); error on negative exponent; operands: matching `int64_t` / `long long` cdata only |
+| `mana.ffi.int64_shl(a, b)` | Signed 64-bit left shift (count mod 64); operands: matching `int64_t` / `long long` cdata only |
+| `mana.ffi.int64_shr(a, b)` | Signed 64-bit arithmetic right shift (count mod 64); operands: matching `int64_t` / `long long` cdata only |
+| `mana.ffi.int64_sub(a, b)` | Signed 64-bit subtract (wrap); operands: matching `int64_t` / `long long` cdata only |
+| `mana.ffi.int64_unm(a)` | Signed 64-bit unary minus (wrap; `INT64_MIN` stays `INT64_MIN`); operand: matching `int64_t` / `long long` cdata only |
+| `mana.ffi.int_cast(ct, value)` | Integer / bool conversion; `value` is a Lua number, Lua boolean, or scalar int/bool CData (not enum CData); result is CData suitable for `*_new_index` / `ptr_new_deref` / `mana.ffi.call` |
+| `mana.ffi.int_from_enum(enum_cd)` | Enum -> tag integer |
+| `mana.ffi.int_from_float(int_ct, value)` | Float -> integer; `value` must be scalar float CData (not a Lua number) |
+| `mana.ffi.int_from_ptr(int_ct, value)` | Pointer -> integer address |
+| `mana.ffi.is_cdata(x)` | Predicate: is `x` a CData userdata? |
+| `mana.ffi.is_ctype(x)` | Predicate: is `x` a CType userdata? |
+| `mana.ffi.load(ns, path)` | Load a dynamic library from an explicit path into a previously declared namespace |
+| `mana.ffi.metakind(pred, mt)` | Attach a Lua metatable via a predicate function (first-match-wins) |
+| `mana.ffi.metatype(ct, mt)` | Attach a Lua metatable to an exact CType |
+| `mana.ffi.namespace(name)` | Create a logical namespace for types and symbols |
+| `mana.ffi.nil_from_nullptr(cd)` | Convert a null pointer cdata to Lua nil |
+| `mana.ffi.NULL` | Explicit null `void *` cdata sentinel (Lua `nil` is not a null pointer) |
+| `mana.ffi.number_from_int(cd)` | Convert scalar int/bool cdata to a Lua number |
+| `mana.ffi.number_from_float(cd)` | Convert scalar float cdata to a Lua number |
+| `mana.ffi.offset_of(ct, field)` | Byte offset of a struct/union field |
+| `mana.ffi.ptr_add(ptr_cd, n)` | Pointer + integer (scaled by element size; `void*` is byte-oriented) |
+| `mana.ffi.ptr_cast(ptr_ct, value)` | Pointer reinterpret only (pointer/null/func cdata or lightuserdata); use `mana.ffi.NULL` for null |
+| `mana.ffi.ptr_deref(cd)` | Dereference a pointer cdata (read) |
+| `mana.ffi.ptr_new_deref(ptr_cd, cd)` | Write through a pointer cdata (store into `*ptr_cd`); `cd` must be CData |
+| `mana.ffi.ptr_diff(ptr_a, ptr_b)` | Element difference `(a - b) / sizeof(*a)` as a Lua integer |
+| `mana.ffi.ptr_eq(ptr_a, ptr_b)` | Pointer address equality |
+| `mana.ffi.ptr_from_int(ptr_ct, value)` | Integer address -> pointer; `value` must be integer CData (not a Lua number, not enum CData) |
+| `mana.ffi.ptr_le(ptr_a, ptr_b)` | Pointer address less-or-equal (compatible pointees or `void*`) |
+| `mana.ffi.ptr_lt(ptr_a, ptr_b)` | Pointer address less-than (compatible pointees or `void*`) |
+| `mana.ffi.ptr_sub(ptr_cd, n)` | Pointer - integer (scaled by element size) |
+| `mana.ffi.runtime_size_of(cd)` | Runtime size of a CData object in bytes (VLA/VLS length included) |
+| `mana.ffi.runtime_type_info(cd)` | Diagnostic table for a CData (runtime length / flex_length for VLA/VLS) |
+| `mana.ffi.static_size_of(ct)` | Static size of a CType in bytes (0 for incomplete arrays / VLS prefix) |
+| `mana.ffi.static_type_info(ct)` | Diagnostic table describing a CType |
+| `mana.ffi.string_from_arr(arr[, len])` | Read a Lua string from a char/u8 array CData |
+| `mana.ffi.string_from_ptr(ptr[, len])` | Read a Lua string from a pointer CData or NULL |
+| `mana.ffi.struct_from_table(ct, tbl)` | Allocate a struct cdata and initialise it from a Lua table |
+| `mana.ffi.struct_index(cd, name)` | Read a struct field as cdata |
+| `mana.ffi.struct_new_index(cd, name, cd)` | Write a struct field; `cd` must be CData (use `struct_from_table` for nested aggregates) |
+| `mana.ffi.struct_splat(ct, byte)` | Allocate a struct CData of type `ct` with storage byte-filled from a Lua number |
+| `mana.ffi.table_from_arr(cd)` | Convert an array cdata to a Lua table (0-based keys) |
+| `mana.ffi.table_from_struct(cd)` | Convert a struct cdata to a Lua table (field names as keys) |
+| `mana.ffi.table_from_union(cd)` | Convert a union cdata to a Lua table |
+| `mana.ffi.table_from_vec(cd)` | Convert a vector cdata to a Lua table (0-based keys) |
+| `mana.ffi.type_of(cd)` | `CType` of an existing cdata |
+| `mana.ffi.uint64_add(a, b)` | Unsigned 64-bit add (mod 2⁶⁴); operands: matching `uint64_t` / `unsigned long long` cdata only (no Lua numbers) |
+| `mana.ffi.uint64_band(a, b)` | Unsigned 64-bit bitwise AND; operands: matching `uint64_t` / `unsigned long long` cdata only |
+| `mana.ffi.uint64_bnot(a)` | Unsigned 64-bit bitwise NOT; operand: matching `uint64_t` / `unsigned long long` cdata only |
+| `mana.ffi.uint64_bor(a, b)` | Unsigned 64-bit bitwise OR; operands: matching `uint64_t` / `unsigned long long` cdata only |
+| `mana.ffi.uint64_bxor(a, b)` | Unsigned 64-bit bitwise XOR; operands: matching `uint64_t` / `unsigned long long` cdata only |
+| `mana.ffi.uint64_div(a, b)` | Unsigned 64-bit divide; error on divide-by-zero; operands: matching `uint64_t` / `unsigned long long` cdata only |
+| `mana.ffi.uint64_eq(a, b)` | Unsigned 64-bit equality -> Lua boolean; operands: matching `uint64_t` / `unsigned long long` cdata only |
+| `mana.ffi.uint64_le(a, b)` | Unsigned 64-bit less-or-equal -> Lua boolean; operands: matching `uint64_t` / `unsigned long long` cdata only |
+| `mana.ffi.uint64_lt(a, b)` | Unsigned 64-bit less-than -> Lua boolean; operands: matching `uint64_t` / `unsigned long long` cdata only |
+| `mana.ffi.uint64_mod(a, b)` | Unsigned 64-bit remainder; error on divide-by-zero; operands: matching `uint64_t` / `unsigned long long` cdata only |
+| `mana.ffi.uint64_mul(a, b)` | Unsigned 64-bit multiply (mod 2⁶⁴); operands: matching `uint64_t` / `unsigned long long` cdata only |
+| `mana.ffi.uint64_pow(a, b)` | Unsigned 64-bit integer power (mod 2⁶⁴); operands: matching `uint64_t` / `unsigned long long` cdata only |
+| `mana.ffi.uint64_shl(a, b)` | Unsigned 64-bit left shift (count mod 64); operands: matching `uint64_t` / `unsigned long long` cdata only |
+| `mana.ffi.uint64_shr(a, b)` | Unsigned 64-bit logical right shift (count mod 64); operands: matching `uint64_t` / `unsigned long long` cdata only |
+| `mana.ffi.uint64_sub(a, b)` | Unsigned 64-bit subtract (mod 2⁶⁴); operands: matching `uint64_t` / `unsigned long long` cdata only |
+| `mana.ffi.uint64_unm(a)` | Unsigned 64-bit two's-complement negation (mod 2⁶⁴); operand: matching `uint64_t` / `unsigned long long` cdata only |
+| `mana.ffi.union_from_table(ct, tbl)` | Allocate a union cdata and initialise it from a Lua table |
+| `mana.ffi.union_index(cd, name)` | Read a union field as cdata |
+| `mana.ffi.union_new_index(cd, name, cd)` | Write a union field; `cd` must be CData |
+| `mana.ffi.union_splat(ct, byte)` | Allocate a union CData of type `ct` with storage byte-filled from a Lua number |
+| `mana.ffi.vec_add(a, b)` | Element-wise vector add; both operands must be same-length vector cdata (no scalar splat) |
+| `mana.ffi.vec_band(a, b)` | Element-wise vector bitwise AND (integer lanes only); both operands same-length vector cdata |
+| `mana.ffi.vec_bnot(a)` | Element-wise vector bitwise NOT (integer lanes only) |
+| `mana.ffi.vec_bor(a, b)` | Element-wise vector bitwise OR (integer lanes only); both operands same-length vector cdata |
+| `mana.ffi.vec_bxor(a, b)` | Element-wise vector bitwise XOR (integer lanes only); both operands same-length vector cdata |
+| `mana.ffi.vec_div(a, b)` | Element-wise vector divide; error on divide-by-zero; both operands same-length vector cdata |
+| `mana.ffi.vec_from_table(ct, tbl)` | Allocate a vector cdata and initialise it from a Lua table |
+| `mana.ffi.vec_index(cd, index)` | Read a vector element as cdata |
+| `mana.ffi.vec_mod(a, b)` | Element-wise vector remainder; error on divide-by-zero; both operands same-length vector cdata |
+| `mana.ffi.vec_mul(a, b)` | Element-wise vector multiply; both operands same-length vector cdata |
+| `mana.ffi.vec_new_index(cd, index, cd)` | Write a vector lane; `cd` must be CData |
+| `mana.ffi.vec_pow(a, b)` | Element-wise vector integer/float power; integer path errors on negative exponent; both operands same-length vector cdata |
+| `mana.ffi.vec_shl(a, b)` | Element-wise vector left shift (integer lanes; count mod 64); both operands same-length vector cdata |
+| `mana.ffi.vec_shr(a, b)` | Element-wise vector right shift (integer lanes; arithmetic for signed, logical for unsigned; count mod 64); both operands same-length vector cdata |
+| `mana.ffi.vec_splat(ct, scalar_cd)` | Allocate a vector CData of type `ct` with every lane set from scalar CData of the element type |
+| `mana.ffi.vec_sub(a, b)` | Element-wise vector subtract; both operands same-length vector cdata |
+| `mana.ffi.vec_unm(a)` | Element-wise vector unary minus |
 
 ### Log levels (quick reminder)
 
@@ -627,5 +756,8 @@ Selected `ffi.*` functions:
 - Variadic callbacks remain unsupported.
 - First-class `va_list` is supported as an opaque ABI object; `va_arg` helpers are not yet provided.
 - The project is Linux-only.
+- The Lua VM frealloc path does not preserve libc `errno`. Use `mana.ffi.errno()`
+  and mana-driven allocations/`call` for the post-call guarantee; pure Lua GC
+  between observations can still clobber libc errno.
 
 This document will grow as the 0.1.0 milestone is completed. Contributions that keep the same explicit, no-magic style are welcome.

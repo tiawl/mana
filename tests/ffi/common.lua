@@ -1,5 +1,5 @@
-ffi.namespace("libc")
-ffi.cdef("libc", [[
+mana.ffi.namespace("libc")
+mana.ffi.cdef("libc", [[
   int abs(int x);
   long labs(long x);
   long long llabs(long long x);
@@ -148,10 +148,10 @@ ffi.cdef("libc", [[
   ssize_t read(int fd, void *buf, size_t count);
   int access(const char *pathname, int mode);
 ]])
-ffi.bind("libc")
+mana.ffi.bind("libc")
 
-ffi.namespace("libm")
-ffi.cdef("libm", [[
+mana.ffi.namespace("libm")
+mana.ffi.cdef("libm", [[
   double fabs(double x);
   float fabsf(float x);
   long double fabsl(long double x);
@@ -189,10 +189,10 @@ ffi.cdef("libm", [[
   double nan(const char *tagp);
   double nextafter(double x, double y);
 ]])
-ffi.load("libm", "libm.so.6")
+mana.ffi.load("libm", "libm.so.6")
 
-ffi.namespace("types")
-ffi.cdef("types", [[
+mana.ffi.namespace("types")
+mana.ffi.cdef("types", [[
   typedef unsigned char uint8_t;
   typedef signed char int8_t;
   typedef unsigned short uint16_t;
@@ -338,8 +338,8 @@ ffi.cdef("types", [[
   typedef void (*fn_arg_cb_t)(int (*fp)(int));
 ]])
 
-ffi.namespace("vectors")
-ffi.cdef("vectors", [[
+mana.ffi.namespace("vectors")
+mana.ffi.cdef("vectors", [[
   typedef int int32_t;
   typedef float float32_t;
 
@@ -353,13 +353,13 @@ ffi.cdef("vectors", [[
 function cval(x)
   if x == nil then return nil end
   if type(x) ~= "userdata" then return x end
-  local ok, val = pcall(ffi.number_from_int, x)
+  local ok, val = pcall(mana.ffi.number_from_int, x)
   if ok then return val end
-  ok, val = pcall(ffi.number_from_float, x)
+  ok, val = pcall(mana.ffi.number_from_float, x)
   if ok then return val end
-  ok, val = pcall(ffi.bool_from_int, x)
+  ok, val = pcall(mana.ffi.bool_from_int, x)
   if ok then return val end
-  ok, val = pcall(ffi.nil_from_nullptr, x)
+  ok, val = pcall(mana.ffi.nil_from_nullptr, x)
   if ok then return val end
   return x
 end
@@ -370,18 +370,18 @@ end
 -- the value left by a prior FFI call.
 local function with_errno_preserved(fn)
   local saved = nil
-  if ffi and ffi.C and ffi.C.libc and ffi.C.libc.__errno_location then
-    local ok, p = pcall(ffi.call, ffi.C.libc.__errno_location)
+  if mana and mana.ffi and mana.ffi.C and mana.ffi.C.libc and mana.ffi.C.libc.__errno_location then
+    local ok, p = pcall(mana.ffi.call, mana.ffi.C.libc.__errno_location)
     if ok and p ~= nil then
-      local ok2, v = pcall(function() return cval(ffi.ptr_deref(p)) end)
+      local ok2, v = pcall(function() return cval(mana.ffi.ptr_deref(p)) end)
       if ok2 then saved = v end
     end
   end
   fn()
-  if saved ~= nil and ffi and ffi.C and ffi.C.libc and ffi.C.libc.__errno_location then
-    local ok, p = pcall(ffi.call, ffi.C.libc.__errno_location)
+  if saved ~= nil and mana and mana.ffi and mana.ffi.C and mana.ffi.C.libc and mana.ffi.C.libc.__errno_location then
+    local ok, p = pcall(mana.ffi.call, mana.ffi.C.libc.__errno_location)
     if ok and p ~= nil and ch then
-      pcall(ffi.ptr_new_deref, p, ch(saved))
+      pcall(mana.ffi.ptr_new_deref, p, ch(saved))
     end
   end
 end
@@ -428,28 +428,28 @@ function assert_nil(val, msg)
 end
 
 function assert_i64_eq(actual, expected, msg)
-  assert_true(ffi.int64_eq(actual, expected) == true, msg)
+  assert_true(mana.ffi.int64_eq(actual, expected) == true, msg)
 end
 
 function assert_u64_eq(actual, expected, msg)
-  assert_true(ffi.uint64_eq(actual, expected) == true, msg)
+  assert_true(mana.ffi.uint64_eq(actual, expected) == true, msg)
 end
 
 -- Assert all four int lanes of a v4si.
 function assert_v4si(v, a, b, c, d, msg)
-  assert_eq(ffi.vec_index(v, 0), a, (msg or "v4si") .. "[0]")
-  assert_eq(ffi.vec_index(v, 1), b, (msg or "v4si") .. "[1]")
-  assert_eq(ffi.vec_index(v, 2), c, (msg or "v4si") .. "[2]")
-  assert_eq(ffi.vec_index(v, 3), d, (msg or "v4si") .. "[3]")
+  assert_eq(mana.ffi.vec_index(v, 0), a, (msg or "v4si") .. "[0]")
+  assert_eq(mana.ffi.vec_index(v, 1), b, (msg or "v4si") .. "[1]")
+  assert_eq(mana.ffi.vec_index(v, 2), c, (msg or "v4si") .. "[2]")
+  assert_eq(mana.ffi.vec_index(v, 3), d, (msg or "v4si") .. "[3]")
 end
 
 -- Assert all four float lanes of a v4sf (eps default 1e-5).
 function assert_v4sf(v, a, b, c, d, msg, eps)
   eps = eps or 1e-5
-  assert_near(ffi.vec_index(v, 0), a, eps, (msg or "v4sf") .. "[0]")
-  assert_near(ffi.vec_index(v, 1), b, eps, (msg or "v4sf") .. "[1]")
-  assert_near(ffi.vec_index(v, 2), c, eps, (msg or "v4sf") .. "[2]")
-  assert_near(ffi.vec_index(v, 3), d, eps, (msg or "v4sf") .. "[3]")
+  assert_near(mana.ffi.vec_index(v, 0), a, eps, (msg or "v4sf") .. "[0]")
+  assert_near(mana.ffi.vec_index(v, 1), b, eps, (msg or "v4sf") .. "[1]")
+  assert_near(mana.ffi.vec_index(v, 2), c, eps, (msg or "v4sf") .. "[2]")
+  assert_near(mana.ffi.vec_index(v, 3), d, eps, (msg or "v4sf") .. "[3]")
 end
 
 function starts_with(s, prefix)
@@ -475,7 +475,7 @@ end
 function assert_fails(err_id, fn, ...)
   local ok, err
   if type(fn) == "userdata" then
-    ok, err = pcall(ffi.call, fn, ...)
+    ok, err = pcall(mana.ffi.call, fn, ...)
   else
     ok, err = pcall(fn, ...)
   end
@@ -491,125 +491,125 @@ function assert_fails(err_id, fn, ...)
   end)
 end
 
-bool_t = ffi.ctype("libc", "_Bool")
-char_t = ffi.ctype("libc", "char")
-int_t = ffi.ctype("libc", "int")
-long_t = ffi.ctype("libc", "long");
-llong_t = ffi.ctype("libc", "long long")
-uint_t = ffi.ctype("libc", "unsigned int")
-ulong_t = ffi.ctype("libc", "unsigned long")
-ullong_t = ffi.ctype("libc", "unsigned long long")
-float_t = ffi.ctype("libc", "float")
-double_t = ffi.ctype("libc", "double")
-ldouble_t = ffi.ctype("libc", "long double")
-size_t = ffi.ctype("libc", "size_t")
-void_t = ffi.ctype("libc", "void")
+bool_t = mana.ffi.ctype("libc", "_Bool")
+char_t = mana.ffi.ctype("libc", "char")
+int_t = mana.ffi.ctype("libc", "int")
+long_t = mana.ffi.ctype("libc", "long");
+llong_t = mana.ffi.ctype("libc", "long long")
+uint_t = mana.ffi.ctype("libc", "unsigned int")
+ulong_t = mana.ffi.ctype("libc", "unsigned long")
+ullong_t = mana.ffi.ctype("libc", "unsigned long long")
+float_t = mana.ffi.ctype("libc", "float")
+double_t = mana.ffi.ctype("libc", "double")
+ldouble_t = mana.ffi.ctype("libc", "long double")
+size_t = mana.ffi.ctype("libc", "size_t")
+void_t = mana.ffi.ctype("libc", "void")
 
-int8_t = ffi.ctype("types", "int8_t")
-int16_t = ffi.ctype("types", "int16_t")
-int32_t = ffi.ctype("types", "int32_t")
-int64_t = ffi.ctype("types", "int64_t")
-uint8_t = ffi.ctype("types", "uint8_t")
-uint16_t = ffi.ctype("types", "uint16_t")
-uint32_t = ffi.ctype("types", "uint32_t")
-uint64_t = ffi.ctype("types", "uint64_t")
-float32_t = ffi.ctype("types", "float32_t")
-float64_t = ffi.ctype("types", "float64_t")
+int8_t = mana.ffi.ctype("types", "int8_t")
+int16_t = mana.ffi.ctype("types", "int16_t")
+int32_t = mana.ffi.ctype("types", "int32_t")
+int64_t = mana.ffi.ctype("types", "int64_t")
+uint8_t = mana.ffi.ctype("types", "uint8_t")
+uint16_t = mana.ffi.ctype("types", "uint16_t")
+uint32_t = mana.ffi.ctype("types", "uint32_t")
+uint64_t = mana.ffi.ctype("types", "uint64_t")
+float32_t = mana.ffi.ctype("types", "float32_t")
+float64_t = mana.ffi.ctype("types", "float64_t")
 
-function i(n) return ffi.int_cast(int_t, n) end
-function l(n) return ffi.int_cast(long_t, n) end
-function ll(n) return ffi.int_cast(llong_t, n) end
-function u(n) return ffi.int_cast(uint_t, n) end
-function ul(n) return ffi.int_cast(ulong_t, n) end
-function ull(n) return ffi.int_cast(ullong_t, n) end
-function f(n) return ffi.float_cast(float_t, n) end
-function d(n) return ffi.float_cast(double_t, n) end
-function ld(n) return ffi.float_cast(ldouble_t, n) end
-function sz(n) return ffi.int_cast(size_t, n) end
-function ch(n) return ffi.int_cast(char_t, n) end
-function u8(n) return ffi.int_cast(uint8_t, n) end
-function i8(n) return ffi.int_cast(int8_t, n) end
-function i16(n) return ffi.int_cast(int16_t, n) end
-function i32(n) return ffi.int_cast(int32_t, n) end
-function u32(n) return ffi.int_cast(uint32_t, n) end
-function f32(n) return ffi.float_cast(float32_t, n) end
-function i64(n) return ffi.int_cast(int64_t, n) end
-function u64(n) return ffi.int_cast(uint64_t, n) end
-function f64(n) return ffi.float_cast(float64_t, n) end
-function bool(b) if b then return ffi.int_cast(bool_t, 1) else return ffi.int_cast(bool_t, 0) end end
+function i(n) return mana.ffi.int_cast(int_t, n) end
+function l(n) return mana.ffi.int_cast(long_t, n) end
+function ll(n) return mana.ffi.int_cast(llong_t, n) end
+function u(n) return mana.ffi.int_cast(uint_t, n) end
+function ul(n) return mana.ffi.int_cast(ulong_t, n) end
+function ull(n) return mana.ffi.int_cast(ullong_t, n) end
+function f(n) return mana.ffi.float_cast(float_t, n) end
+function d(n) return mana.ffi.float_cast(double_t, n) end
+function ld(n) return mana.ffi.float_cast(ldouble_t, n) end
+function sz(n) return mana.ffi.int_cast(size_t, n) end
+function ch(n) return mana.ffi.int_cast(char_t, n) end
+function u8(n) return mana.ffi.int_cast(uint8_t, n) end
+function i8(n) return mana.ffi.int_cast(int8_t, n) end
+function i16(n) return mana.ffi.int_cast(int16_t, n) end
+function i32(n) return mana.ffi.int_cast(int32_t, n) end
+function u32(n) return mana.ffi.int_cast(uint32_t, n) end
+function f32(n) return mana.ffi.float_cast(float32_t, n) end
+function i64(n) return mana.ffi.int_cast(int64_t, n) end
+function u64(n) return mana.ffi.int_cast(uint64_t, n) end
+function f64(n) return mana.ffi.float_cast(float64_t, n) end
+function bool(b) if b then return mana.ffi.int_cast(bool_t, 1) else return mana.ffi.int_cast(bool_t, 0) end end
 
-char_ptr_t = ffi.ctype("libc", "char *")
-char_ptr2_t = ffi.ctype("libc", "char **")
-uchar_ptr_t = ffi.ctype("libc", "unsigned char *")
-int32_ptr_t = ffi.ctype("types", "int32_t *")
-int32_ptr2_t = ffi.ctype("types", "int32_t **")
-int32_ptr3_t = ffi.ctype("types", "int32_t ***")
-int32_ptr4_t = ffi.ctype("types", "int32_t ****")
-uint8_ptr_t = ffi.ctype("types", "uint8_t *")
-float32_ptr_t = ffi.ctype("types", "float32_t *")
-void_ptr_t = ffi.ctype("libc", "void *")
-void_ptr2_t = ffi.ctype("libc", "void **")
-void_ptr3_t = ffi.ctype("libc", "void ***")
+char_ptr_t = mana.ffi.ctype("libc", "char *")
+char_ptr2_t = mana.ffi.ctype("libc", "char **")
+uchar_ptr_t = mana.ffi.ctype("libc", "unsigned char *")
+int32_ptr_t = mana.ffi.ctype("types", "int32_t *")
+int32_ptr2_t = mana.ffi.ctype("types", "int32_t **")
+int32_ptr3_t = mana.ffi.ctype("types", "int32_t ***")
+int32_ptr4_t = mana.ffi.ctype("types", "int32_t ****")
+uint8_ptr_t = mana.ffi.ctype("types", "uint8_t *")
+float32_ptr_t = mana.ffi.ctype("types", "float32_t *")
+void_ptr_t = mana.ffi.ctype("libc", "void *")
+void_ptr2_t = mana.ffi.ctype("libc", "void **")
+void_ptr3_t = mana.ffi.ctype("libc", "void ***")
 
-time_t = ffi.ctype("libc", "time_t")
-timespec_t = ffi.ctype("libc", "struct timespec")
-timeval_t = ffi.ctype("libc", "struct timeval")
-sigval_t = ffi.ctype("libc", "union sigval")
-point2_t = ffi.ctype("types", "struct point2")
-rect_t = ffi.ctype("types", "struct rect")
-nested_t = ffi.ctype("types", "struct nested")
-i32f32_t = ffi.ctype("types", "union i32f32")
-multi_t = ffi.ctype("types", "union multi")
-color_t = ffi.ctype("types", "enum color")
-packed_t = ffi.ctype("types", "struct packed_like")
-with_array_t = ffi.ctype("types", "struct with_array")
-with_ptr_t = ffi.ctype("types", "struct with_ptr")
+time_t = mana.ffi.ctype("libc", "time_t")
+timespec_t = mana.ffi.ctype("libc", "struct timespec")
+timeval_t = mana.ffi.ctype("libc", "struct timeval")
+sigval_t = mana.ffi.ctype("libc", "union sigval")
+point2_t = mana.ffi.ctype("types", "struct point2")
+rect_t = mana.ffi.ctype("types", "struct rect")
+nested_t = mana.ffi.ctype("types", "struct nested")
+i32f32_t = mana.ffi.ctype("types", "union i32f32")
+multi_t = mana.ffi.ctype("types", "union multi")
+color_t = mana.ffi.ctype("types", "enum color")
+packed_t = mana.ffi.ctype("types", "struct packed_like")
+with_array_t = mana.ffi.ctype("types", "struct with_array")
+with_ptr_t = mana.ffi.ctype("types", "struct with_ptr")
 
-div_t = ffi.ctype("libc", "div_t")
-ldiv_t = ffi.ctype("libc", "ldiv_t")
-lldiv_t = ffi.ctype("libc", "lldiv_t")
+div_t = mana.ffi.ctype("libc", "div_t")
+ldiv_t = mana.ffi.ctype("libc", "ldiv_t")
+lldiv_t = mana.ffi.ctype("libc", "lldiv_t")
 
 -- Padding edge-case ctypes
-pad_char_int_t = ffi.ctype("types", "struct pad_char_int")
-pad_char_ptr_t = ffi.ctype("types", "struct pad_char_ptr")
-pad_trailing_t = ffi.ctype("types", "struct pad_trailing")
-pad_two_chars_t = ffi.ctype("types", "struct pad_two_chars")
-pad_char_short_int_t = ffi.ctype("types", "struct pad_char_short_int")
-pad_nested_inner_t = ffi.ctype("types", "struct pad_nested_inner")
-pad_nested_outer_t = ffi.ctype("types", "struct pad_nested_outer")
-pad_only_char_t = ffi.ctype("types", "struct pad_only_char")
-pad_union_small_t = ffi.ctype("types", "union pad_union_small")
-pad_union_char_int_t = ffi.ctype("types", "union pad_union_char_int")
-pad_array_member_t = ffi.ctype("types", "struct pad_array_member")
+pad_char_int_t = mana.ffi.ctype("types", "struct pad_char_int")
+pad_char_ptr_t = mana.ffi.ctype("types", "struct pad_char_ptr")
+pad_trailing_t = mana.ffi.ctype("types", "struct pad_trailing")
+pad_two_chars_t = mana.ffi.ctype("types", "struct pad_two_chars")
+pad_char_short_int_t = mana.ffi.ctype("types", "struct pad_char_short_int")
+pad_nested_inner_t = mana.ffi.ctype("types", "struct pad_nested_inner")
+pad_nested_outer_t = mana.ffi.ctype("types", "struct pad_nested_outer")
+pad_only_char_t = mana.ffi.ctype("types", "struct pad_only_char")
+pad_union_small_t = mana.ffi.ctype("types", "union pad_union_small")
+pad_union_char_int_t = mana.ffi.ctype("types", "union pad_union_char_int")
+pad_array_member_t = mana.ffi.ctype("types", "struct pad_array_member")
 
-ptr_size = ffi.static_size_of(void_ptr_t)
-size_t_size = ffi.static_size_of(size_t)
-long_size = ffi.static_size_of(long_t)
-time_t_size = ffi.static_size_of(time_t)
+ptr_size = mana.ffi.static_size_of(void_ptr_t)
+size_t_size = mana.ffi.static_size_of(size_t)
+long_size = mana.ffi.static_size_of(long_t)
+time_t_size = mana.ffi.static_size_of(time_t)
 
 -- int_binop_t is a typedef to function pointer or function; accept either
-binop_t = ffi.ctype("types", "int_binop_t")
-compar_t = ffi.ctype("types", "compar_t")
+binop_t = mana.ffi.ctype("types", "int_binop_t")
+compar_t = mana.ffi.ctype("types", "compar_t")
 
-v4si_t = ffi.ctype("vectors", "v4si")
-v4sf_t = ffi.ctype("vectors", "v4sf")
-v8si_t = ffi.ctype("vectors", "v8si")
+v4si_t = mana.ffi.ctype("vectors", "v4si")
+v4sf_t = mana.ffi.ctype("vectors", "v4sf")
+v8si_t = mana.ffi.ctype("vectors", "v8si")
 
 -- Fixed-size char array initialized from a Lua string (NUL-terminated when
--- capacity allows), returned as a pointer via ffi.address_of (no array decay).
+-- capacity allows), returned as a pointer via mana.ffi.address_of (no array decay).
 -- Backing arrays are retained so the pointer stays valid for the suite.
--- ffi.cdata no longer accepts a string initializer; fill byte-by-byte via set.
+-- mana.ffi.cdata no longer accepts a string initializer; fill byte-by-byte via set.
 local _cstr_keep = {}
 function cstr(s)
   local n = #s + 1
-  local ct = ffi.ctype("libc", "char[" .. tostring(n) .. "]")
-  local arr = ffi.cdata(ct)
+  local ct = mana.ffi.ctype("libc", "char[" .. tostring(n) .. "]")
+  local arr = mana.ffi.cdata(ct)
   for i = 1, #s do
-    ffi.arr_new_index(arr, i - 1, ch(string.byte(s, i)))
+    mana.ffi.arr_new_index(arr, i - 1, ch(string.byte(s, i)))
   end
-  ffi.arr_new_index(arr, #s, ch(0))
+  mana.ffi.arr_new_index(arr, #s, ch(0))
   _cstr_keep[#_cstr_keep + 1] = arr
-  return ffi.address_of(arr)
+  return mana.ffi.address_of(arr)
 end
 
 -- Array of element type string in namespace with length n, optional init.
@@ -619,22 +619,22 @@ end
 -- arr_new_index requires CData values; callers must not pass plain Lua numbers
 -- here unless a typed wrapper boxes them first.
 local function arr_ns(ns, type_str, n, init, box)
-  local ct = ffi.ctype(ns, type_str .. "[" .. tostring(n) .. "]")
+  local ct = mana.ffi.ctype(ns, type_str .. "[" .. tostring(n) .. "]")
   if init == nil then
-    return ffi.cdata(ct)
+    return mana.ffi.cdata(ct)
   end
   if type(init) == "table" then
-    return ffi.arr_from_table(ct, init)
+    return mana.ffi.arr_from_table(ct, init)
   end
-  local arr = ffi.cdata(ct)
+  local arr = mana.ffi.cdata(ct)
   if type(init) == "string" then
     local lim = math.min(#init, n)
     for i = 1, lim do
       local b = string.byte(init, i)
-      ffi.arr_new_index(arr, i - 1, box(b))
+      mana.ffi.arr_new_index(arr, i - 1, box(b))
     end
     if lim < n then
-      ffi.arr_new_index(arr, lim, box(0))
+      mana.ffi.arr_new_index(arr, lim, box(0))
     end
     return arr
   end
@@ -643,7 +643,7 @@ local function arr_ns(ns, type_str, n, init, box)
     if not box then error("arr_ns: numeric init requires a box function") end
     init = box(init)
   end
-  ffi.arr_new_index(arr, 0, init)
+  mana.ffi.arr_new_index(arr, 0, init)
   return arr
 end
 
@@ -663,61 +663,82 @@ function i64_arr(n, init)
   return arr_ns("types", "int64_t", n, init, i64)
 end
 
--- Element at index 0: arrays/vectors via ffi.arr_index, pointers via ffi.ptr_deref only.
+-- Element at index 0: arrays/vectors via mana.ffi.arr_index, pointers via mana.ffi.ptr_deref only.
 local function first_elem(x)
-  local ok, v = pcall(function() return ffi.arr_index(x, 0) end)
+  local ok, v = pcall(function() return mana.ffi.arr_index(x, 0) end)
   if ok then return v end
-  return ffi.ptr_deref(x)
+  return mana.ffi.ptr_deref(x)
 end
 
 local function ptr_as_pointer(p)
-  return ffi.address_of(first_elem(p))
+  return mana.ffi.address_of(first_elem(p))
 end
 
 local function ptr_addr(p)
-  return cval(ffi.int_cast(size_t, ptr_as_pointer(p)))
+  return cval(mana.ffi.int_cast(size_t, ptr_as_pointer(p)))
 end
 
 function ptr_add(p, n)
   local base = ptr_as_pointer(p)
-  return ffi.ptr_add(base, n)
+  return mana.ffi.ptr_add(base, n)
 end
 
 function ptr_sub(p, n)
   local base = ptr_as_pointer(p)
-  return ffi.ptr_sub(base, n)
+  return mana.ffi.ptr_sub(base, n)
 end
 
 function ptr_diff(a, b)
   local pa = ptr_as_pointer(a)
   local pb = ptr_as_pointer(b)
-  return ffi.ptr_diff(pa, pb)
+  return mana.ffi.ptr_diff(pa, pb)
 end
 
 -- Pointer element access (replaces indexing on pointer cdata).
 function pget(p, i)
   i = i or 0
-  if i == 0 then return ffi.ptr_deref(p) end
-  return ffi.ptr_deref(ptr_add(p, i))
+  if i == 0 then return mana.ffi.ptr_deref(p) end
+  return mana.ffi.ptr_deref(ptr_add(p, i))
 end
 
 function pset(p, i, v)
   i = i or 0
   if i == 0 then
-    ffi.ptr_new_deref(p, v)
+    mana.ffi.ptr_new_deref(p, v)
     return
   end
-  ffi.ptr_new_deref(ptr_add(p, i), v)
+  mana.ffi.ptr_new_deref(ptr_add(p, i), v)
+end
+
+-- Parse decimal strings into 64-bit cdata via libc (exact full range).
+function i64_from_str(s)
+  local endptr = mana.ffi.cdata(mana.ffi.ctype("libc", "char *[1]"))
+  local v = mana.ffi.call(mana.ffi.C.libc.strtoll, cstr(s), mana.ffi.address_of(endptr), i(10))
+  assert_true(v ~= nil, "strtoll(" .. s .. ") non-nil")
+  if type(v) == "userdata" then
+    return i64(v)
+  end
+  return i64(v)
+end
+
+function u64_from_str(s)
+  local endptr = mana.ffi.cdata(mana.ffi.ctype("libc", "char *[1]"))
+  local v = mana.ffi.call(mana.ffi.C.libc.strtoull, cstr(s), mana.ffi.address_of(endptr), i(10))
+  assert_true(v ~= nil, "strtoull(" .. s .. ") non-nil")
+  if type(v) == "userdata" then
+    return u64(v)
+  end
+  return u64(v)
 end
 
 -- Allocate a flexible-array struct over an explicit byte buffer.
--- (Alternatively ffi.cdata(vls_ct, nelem) sizes the flexible tail directly.)
+-- (Alternatively mana.ffi.cdata(vls_ct, nelem) sizes the flexible tail directly.)
 function vls_new(ns, type_str, n, elem_size)
-  local ct = ffi.ctype(ns, type_str)
-  local prefix = ffi.static_size_of(ct)
+  local ct = mana.ffi.ctype(ns, type_str)
+  local prefix = mana.ffi.static_size_of(ct)
   local total = prefix + n * elem_size
   if total < 1 then total = 1 end
-  local buf = ffi.cdata(ffi.ctype("libc", "unsigned char[" .. tostring(total) .. "]"))
-  local ptr_t = ffi.ctype(ns, type_str .. " *")
-  return ffi.ptr_deref(ffi.ptr_cast(ptr_t, ffi.address_of(buf)))
+  local buf = mana.ffi.cdata(mana.ffi.ctype("libc", "unsigned char[" .. tostring(total) .. "]"))
+  local ptr_t = mana.ffi.ctype(ns, type_str .. " *")
+  return mana.ffi.ptr_deref(mana.ffi.ptr_cast(ptr_t, mana.ffi.address_of(buf)))
 end

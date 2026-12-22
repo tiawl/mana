@@ -17,7 +17,7 @@ const std = @import("std");
 const build = @import("build");
 const buildkit = @import("buildkit").v1;
 const protobuf = @import("protobuf");
-const log = @import("log");
+const report = @import("report");
 const json = @import("json");
 
 const user_agent = build.name ++ "-" ++ build.version;
@@ -31,7 +31,7 @@ fn trim(slice: []const u8) []const u8 {
 // Layout in one contiguous block: [Plain | host bytes | read buf | write buf].
 // This avoids separate allocations for the host string and the socket buffers
 // and makes destroy() a single free of the whole slab.  Connections may be
-// returned to Inner.idle for reuse when the request completes cleanly.
+// returned to DockerClient.idle for reuse when the request completes cleanly.
 const Plain = struct {
     connection: std.http.Client.Connection,
 
@@ -91,10 +91,10 @@ inline fn toHeaderCase(snake_case_str: []u8) void {
 
 // Resolved Docker daemon endpoint.
 //
-// Defaults to the local Unix socket.  When DOCKER_HOST is set, Inner.init
-// parses it (accepting both full URIs and bare paths) and replaces this with
-// either a unix or tcp host.  `name` is owned by `gpa` when non-null; the
-// default static path does not need freeing.
+// Defaults to the local Unix socket.  When DOCKER_HOST is set,
+// DockerClient.init parses it (accepting both full URIs and bare paths) and
+// replaces this with either a unix or tcp host. `name` is owned by `gpa`
+// when non-null; the default static path does not need freeing.
 const Host = struct {
     const DEFAULT_SCHEME: Scheme = .unix;
     const DEFAULT_UNIX_HOST = "/var/run/docker.sock";
@@ -140,7 +140,7 @@ const Host = struct {
     }
 };
 
-var singleton: Inner = undefined;
+var singleton: DockerClient = undefined;
 
 // Error taxonomy for the client surface.
 //
@@ -152,14 +152,14 @@ var singleton: Inner = undefined;
 const ConnectUnixError = std.Io.net.UnixAddress.InitError || std.Io.net.UnixAddress.ConnectError || std.Io.Cancelable || std.mem.Allocator.Error;
 const ConnectTcpError = std.http.Client.ConnectTcpError || std.Io.net.HostName.ValidateError;
 const ConnectError = ConnectUnixError || ConnectTcpError;
-const SendInnerError = std.Io.Cancelable || ConnectError || std.Io.Writer.Error || std.Uri.ParseError || std.http.Client.RequestError || std.mem.Allocator.Error || std.http.Client.Request.ReceiveHeadError || std.Io.Writer.Error || Response.Interface.ProcessError || std.json.ParseError(std.json.Scanner) || error{ UnsupportedCompressionMethod, UnsupportedParameterJsonKind };
+const SendInnerError = std.Io.Cancelable || ConnectError || std.Io.Writer.Error || std.Uri.ParseError || std.http.Client.RequestError || std.mem.Allocator.Error || std.http.Client.Request.ReceiveHeadError || std.Io.Writer.Error || Response.Interface.ProcessError || std.json.ParseError(std.json.Scanner) || error{ UnsupportedCompressionMethod, UnsupportedParameterJsonKind, DockerHttpStatus };
 const WriteCtxArchiveError = error{ NameTooLong, OctalOverflow } || std.Io.Dir.OpenError || std.mem.Allocator.Error || std.Io.Dir.SelectiveWalker.Error || std.Io.File.OpenError || std.Io.Reader.StreamError || std.Io.Writer.Error || std.tar.Writer.WriteFileError;
 const SendRestError = SendInnerError;
 const SendBuildkitError = SendInnerError || WriteCtxArchiveError || std.Io.Dir.StatFileError || error{ CtxIsNotDir, UnsupportedCompressionMethod };
 pub const SendRequestValueError = SendRestError || SendBuildkitError || error{UnexpectedInputJsonKind};
 
-pub fn init(arena_instance: *std.heap.ArenaAllocator, gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ, max_idle_connections: usize) void {
-    singleton.init(arena_instance, gpa, io, environ, max_idle_connections);
+pub fn init(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ, max_idle_connections: usize) void {
+    singleton.init(gpa, io, environ, max_idle_connections);
 }
 
 pub fn deinit() void {
@@ -188,8 +188,8 @@ pub fn sendRequestValue(input: *std.json.Value) SendRequestValueError!std.json.V
 // (bounded free list) so the next request can skip connect + Plain alloc.
 // A process-wide mutex is not held across I/O so independent Docker tasks
 // progress in parallel; only the idle list is locked briefly.
-const Inner = struct {
-    arena: std.mem.Allocator,
+const DockerClient = struct {
+    arena: std.heap.ArenaAllocator,
     gpa: std.mem.Allocator,
     http_client: std.http.Client,
     host: Host,
@@ -202,8 +202,8 @@ const Inner = struct {
     // Parse DOCKER_HOST (if set) into self.host.  On any parse / validation
     // failure we log a warning and keep the default Unix socket - the
     // client remains usable rather than aborting startup.
-    fn init(self: *@This(), arena_instance: *std.heap.ArenaAllocator, gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ, max_idle_connections: usize) void {
-        self.arena = arena_instance.allocator();
+    fn init(self: *@This(), gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ, max_idle_connections: usize) void {
+        self.arena = .init(std.heap.page_allocator);
         self.gpa = gpa;
         self.http_client = .{
             .allocator = gpa,
@@ -220,34 +220,34 @@ const Inner = struct {
             const trimmed_host = trim(docker_host.*);
 
             if (trimmed_host.len == 0) {
-                log.warn(error.DockerHostEmpty, "DOCKER_HOST is empty. Using default host.", .{});
+                report.warn(error.DockerHostEmpty, "DOCKER_HOST is empty. Using default host.", .{});
                 return;
             }
 
             var prefixed_uri: []const u8 = undefined;
             const uri = std.Uri.parse(trimmed_host) catch blk: {
-                prefixed_uri = self.arena.print("{s}://{s}", .{ @tagName(Host.DEFAULT_SCHEME), trimmed_host }) catch {
-                    log.warn(error.OutOfMemory, "Out of memory when allocating prefix for DOCKER_HOST. Using default host.", .{});
+                prefixed_uri = self.arena.allocator().print("{s}://{s}", .{ @tagName(Host.DEFAULT_SCHEME), trimmed_host }) catch {
+                    report.warn(error.OutOfMemory, "Out of memory when allocating prefix for DOCKER_HOST. Using default host.", .{});
                     return;
                 };
                 break :blk std.Uri.parse(prefixed_uri) catch {
-                    log.warn(error.UnparseableDockerHost, "DOCKER_HOST can't be parsed. Using default host.", .{});
+                    report.warn(error.UnparseableDockerHost, "DOCKER_HOST can't be parsed. Using default host.", .{});
                     return;
                 };
             };
             const uri_path = uri.path.toRawMaybeAlloc(self.gpa) catch {
-                log.warn(error.OutOfMemory, "Out of memory when allocating for DOCKER_HOST uri path. Using default host.", .{});
+                report.warn(error.OutOfMemory, "Out of memory when allocating for DOCKER_HOST uri path. Using default host.", .{});
                 return;
             };
             var uri_host: std.Io.net.HostName = undefined;
             var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
             if (uri_path.len == 0) {
                 uri_host = std.Io.net.HostName.fromUri(uri, &host_buf) catch {
-                    log.warn(error.UnparseableDockerUriHost, "DOCKER_HOST uri hostname can't be parsed. Using default host.", .{});
+                    report.warn(error.UnparseableDockerUriHost, "DOCKER_HOST uri hostname can't be parsed. Using default host.", .{});
                     return;
                 };
                 if (uri_host.bytes.len == 0) {
-                    log.warn(error.EmptyDockerUriHost, "DOCKER_HOST uri hostname is empty. Using default host.", .{});
+                    report.warn(error.EmptyDockerUriHost, "DOCKER_HOST uri hostname is empty. Using default host.", .{});
                     return;
                 }
             }
@@ -256,21 +256,21 @@ const Inner = struct {
                 switch (scheme) {
                     .unix => {
                         checkUnixSocket(self.http_client.io, uri_path) catch {
-                            log.warn(error.UnexpectedDockerHost, "DOCKER_HOST uri path doesn't exist or isn't a unix socket. Using default host.", .{});
+                            report.warn(error.UnexpectedDockerHost, "DOCKER_HOST uri path doesn't exist or isn't a unix socket. Using default host.", .{});
                             return;
                         };
                         self.host = Host.unix(gpa, uri_path) catch {
-                            log.warn(error.OutOfMemory, "Out of memory when duping unix socket path for DOCKER_HOST. Using default host.", .{});
+                            report.warn(error.OutOfMemory, "Out of memory when duping unix socket path for DOCKER_HOST. Using default host.", .{});
                             return;
                         };
                     },
                     .tcp => self.host = Host.tcp(gpa, uri_host.bytes, uri.port) catch {
-                        log.warn(error.OutOfMemory, "Out of memory when duping tcp host name for DOCKER_HOST. Using default host.", .{});
+                        report.warn(error.OutOfMemory, "Out of memory when duping tcp host name for DOCKER_HOST. Using default host.", .{});
                         return;
                     },
                 }
             } else {
-                log.warn(error.UnknownSchemeDockerHost, "DOCKER_HOST uses an unknown scheme. Using default host.", .{});
+                report.warn(error.UnknownSchemeDockerHost, "DOCKER_HOST uses an unknown scheme. Using default host.", .{});
                 return;
             }
         } else |_| {}
@@ -303,6 +303,7 @@ const Inner = struct {
             conn.destroy(io);
         }
         pool.free_len = 0;
+        self.arena.deinit();
         self.http_client.deinit();
     }
 
@@ -385,7 +386,7 @@ const Inner = struct {
 
     fn verboseRequest(self: @This(), req: *const std.http.Client.Request) void {
         if (!self.verbose) return;
-        log.debug(.{
+        report.debug(.{
             .scope = .request,
             .method = req.method,
             .path = req.uri.path.percent_encoded,
@@ -400,7 +401,7 @@ const Inner = struct {
                         var header_case_field_name: [info.field_names[i].len]u8 = undefined;
                         @memcpy(&header_case_field_name, info.field_names[i]);
                         toHeaderCase(&header_case_field_name);
-                        log.debug(.{
+                        report.debug(.{
                             .scope = .request,
                             .key = &header_case_field_name,
                             .value = overriden,
@@ -410,12 +411,12 @@ const Inner = struct {
                 }
             }
         }
-        for (req.extra_headers) |header| log.debug(.{
+        for (req.extra_headers) |header| report.debug(.{
             .scope = .request,
             .key = &header.name,
             .value = header.value,
         });
-        for (req.privileged_headers) |header| log.debug(.{
+        for (req.privileged_headers) |header| report.debug(.{
             .scope = .request,
             .key = &header.name,
             .value = header.value,
@@ -425,12 +426,12 @@ const Inner = struct {
     fn verboseResponse(self: @This(), http_response: *const std.http.Client.Response) void {
         if (!self.verbose) return;
         var http_response_it = http_response.head.iterateHeaders();
-        log.debug(.{
+        report.debug(.{
             .scope = .response,
             .code = @backingInt(http_response.head.status),
             .status = @tagName(http_response.head.status),
         });
-        while (http_response_it.next()) |header| log.debug(.{
+        while (http_response_it.next()) |header| report.debug(.{
             .scope = .response,
             .key = &header.name,
             .value = header.value,
@@ -564,6 +565,14 @@ const Inner = struct {
             http_response_body.clearRetainingCapacity();
         }
 
+        // Non-2xx Engine responses are task-scoped failures (e.g. 404 page not
+        // found).  Dependents are skipped by the scheduler instead of running
+        // against an error payload treated as success.
+        switch (http_response.head.status.class()) {
+            .success => {},
+            else => return error.DockerHttpStatus,
+        }
+
         // Full response consumed without transport error - eligible for reuse.
         reusable = true;
         return output;
@@ -693,7 +702,7 @@ const Inner = struct {
         defer build_arena_instance.deinit();
 
         var build_impl: Response.Impl.Buildkit = .{
-            .arena = build_arena_instance.allocator(),
+            .arena_allocator = build_arena_instance.allocator(),
         };
         const response = build_impl.response(&archive_buf);
         return self.sendInner(&response, &new_req_body);
@@ -760,7 +769,7 @@ const Response = struct {
         };
 
         const Buildkit = struct {
-            arena: std.mem.Allocator,
+            arena_allocator: std.mem.Allocator,
             b64_buffer: [1024]u8 = undefined,
             proto_reader: std.Io.Reader = undefined,
             status_resp: buildkit.StatusResponse = undefined,
@@ -776,32 +785,32 @@ const Response = struct {
                         const decoded = self.b64_buffer[0..try std.base64.standard.Decoder.calcSizeForSlice(b64_encoded)];
                         try std.base64.standard.Decoder.decode(decoded, b64_encoded);
                         self.proto_reader = .fixed(decoded);
-                        self.status_resp = try buildkit.StatusResponse.decode(&self.proto_reader, self.arena);
+                        self.status_resp = try buildkit.StatusResponse.decode(&self.proto_reader, self.arena_allocator);
                         if (self.status_resp.vertexes.items.len > 0) {
                             for (self.status_resp.vertexes.items) |v| {
                                 if (v.@"error".len > 0) {
                                     const e = error.BuildkitFailure;
-                                    log.Logger.err(e, trim(v.@"error"), .{});
+                                    report.Logger.err(e, trim(v.@"error"), .{});
                                     return e;
-                                } else if (v.started != null and v.completed != null) log.debug(.{ .buildkit_vertex = trim(v.name) });
+                                } else if (v.started != null and v.completed != null) report.debug(.{ .buildkit_vertex = trim(v.name) });
                             }
                         } else if (self.status_resp.statuses.items.len > 0) {
                             for (self.status_resp.statuses.items) |s| {
-                                if (s.started != null and s.completed != null) log.debug(.{ .buildkit_status = trim(s.ID) });
+                                if (s.started != null and s.completed != null) report.debug(.{ .buildkit_status = trim(s.ID) });
                             }
                         } else if (self.status_resp.logs.items.len > 0) {
-                            for (self.status_resp.logs.items) |l| log.debug(.{ .buildkit_log = trim(l.msg) });
+                            for (self.status_resp.logs.items) |l| report.debug(.{ .buildkit_log = trim(l.msg) });
                         } else if (self.status_resp.warnings.items.len > 0) {
-                            for (self.status_resp.warnings.items) |w| log.warn(error.BuildkitFailure, trim(w.short), .{});
+                            for (self.status_resp.warnings.items) |w| report.warn(error.BuildkitFailure, "", .{ .buildkit_warning = trim(w.short) });
                         } else unreachable;
                     } else if (std.mem.eql(u8, id, "moby.image.id")) {
                         const image_id = parsed.object.get("aux").?.object.get("ID").?.string;
-                        log.debug(.{ .image_id = image_id });
+                        report.debug(.{ .image_id = image_id });
                     } else unreachable;
                 } else if (parsed.object.contains("errorDetail")) {
                     const error_message = parsed.object.get("errorDetail").?.object.get("message").?.string;
                     const e = error.DockerBuildEndpointFailure;
-                    log.Logger.err(e, error_message, .{});
+                    report.Logger.err(e, error_message, .{});
                     return e;
                 } else unreachable;
             }

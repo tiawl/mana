@@ -1,0 +1,9 @@
+.{
+    .args = .{
+        "hello",
+    },
+    .err = "RunContextUnsupportedLuaType",
+    .runs = .{
+        .{},
+    },
+}

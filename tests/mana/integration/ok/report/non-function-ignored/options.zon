@@ -1,0 +1,11 @@
+.{
+    .args = .{
+        "hello",
+    },
+    .stderrEqual =
+    \\plain-ok
+    ,
+    .runs = .{
+        .{},
+    },
+}

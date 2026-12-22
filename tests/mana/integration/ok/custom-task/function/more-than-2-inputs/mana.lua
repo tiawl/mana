@@ -1,15 +1,15 @@
-function run:hello(outputs, build_data, dummy, dummy2)
-    io.stderr:write(outputs.get_docker_version[1].Platform.Name .. "\n")
-    io.stderr:write("Hello world !\n")
-    io.stderr:write(build_data.sent.."\n")
-    return {
-        hello = "world"
-    }
-end
+-- Custom task depending on more than two upstream tasks (multi-input DAG).
 
 function build:hello()
     local build_data = { sent = "to run context" }
-    newDockerRestTask("get_docker_version", "v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
-    newCustomTask("hello_world", run.hello, build_data)
-    taskDependsOn("hello_world", "get_docker_version")
+    local get_docker_version = mana.build.add_docker_rest_task("v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
+    local hello_world = mana.build.add_custom_task(function(self, build_data)
+        io.stderr:write(get_docker_version.output[1].Platform.Name .. "\n")
+        io.stderr:write("Hello world !\n")
+        io.stderr:write(build_data.sent.."\n")
+        return {
+            hello = "world"
+        }
+    end, build_data)
+    hello_world:depends_on(get_docker_version)
 end

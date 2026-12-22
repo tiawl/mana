@@ -7,7 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const script = @import("script");
-const log = @import("log");
+const report = @import("report");
 const opt = @import("opt.zig");
 
 var safe_allocator_instance: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
@@ -29,29 +29,28 @@ pub fn main(init: std.process.Init.Minimal) void {
     defer threaded.deinit();
     const io = threaded.io();
 
-    var arena_instance: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
-    defer arena_instance.deinit();
-
     const pool_size = (std.Thread.getCpuCount() catch 0) + 1;
     threaded.setAsyncLimit(.limited(pool_size));
 
-    var options = opt.OptionsParser.init(&arena_instance, gpa);
+    var options = opt.OptionsParser.init(gpa);
     defer options.deinit();
     options.parse(&init.args);
 
     if (options.version) {
         options.printVersion();
-        if (!options.help) std.process.exit(log.ExitCode.info.backingInt());
+        if (!options.help) report.exit(.info);
     }
 
     if (options.help) {
         options.printHelp();
-        std.process.exit(log.ExitCode.info.backingInt());
+        report.exit(.info);
     }
 
-    script.init(&arena_instance, gpa, io, &init.environ, pool_size);
+    script.init(gpa, io, &init.environ, pool_size);
     defer script.deinit();
 
     script.build(options.rule, options.args.items);
-    script.run();
+    // Aggregated exit code from the task graph.  `report.exit` is the single
+    // termination point so a future Lua report callback can intercept it.
+    report.exit(script.run());
 }

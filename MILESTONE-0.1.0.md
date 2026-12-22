@@ -1,13 +1,8 @@
 - side quests:
-  - dockerBuildkit: how to allow output rewriting ?
-  - use local arenas instead of a global one and do not pass arena
-  - rename all non-ffi pushed functions: newDockerRestTask, dockerBuildkit, ...
   - assert all function arguments and return values, pre/postconditions and invariants
-  - all memory must be statically allocated at startup. No memory may be dynamically allocated (or freed and reallocated) after initialization.
   - tests:
     - check if some fatal could be err
-    - check for full log.err and log.lua.err coverage
-    - reorg tests
+    - check for full report.err and report.lua.err coverage
     - write tests for warning
     - improve current unit json tests
     - test the compatibility layer
@@ -33,7 +28,6 @@
     ```
   - docker-cli poc using Teal
   - options:
-    - add log level: add more debug and informations: add log API for Lua ?
+    - add log level option + add more debug and informations + add report API for Lua
     - -f / --file option
-    - -j / --jobs option
     - configure log level and jobs into config file

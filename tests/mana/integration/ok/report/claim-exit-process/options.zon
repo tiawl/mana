@@ -1,0 +1,11 @@
+.{
+    .args = .{
+        "hello",
+    },
+    .stderrMatch =
+    \\CLAIMED_EXIT:0
+    ,
+    .runs = .{
+        .{},
+    },
+}

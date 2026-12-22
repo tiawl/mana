@@ -4,7 +4,7 @@ const pkg_name = @tagName(pkg.name);
 const protobuf = @import("protobuf");
 const RunProtocStep = protobuf.RunProtocStep;
 const TranslateC = @import("translate_c").Translator;
-const log = @import("src/log.zig");
+const report = @import("src/report.zig");
 
 fn buildOptionsModule(builder: *std.Build) *std.Build.Module {
     const options = builder.addOptions();
@@ -114,7 +114,7 @@ fn buildBuildkitModule(builder: *std.Build, target: std.Build.ResolvedTarget, op
     };
 }
 
-fn buildDockerModule(builder: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, options_mod: *std.Build.Module, protobuf_mod: *std.Build.Module, buildkit_mod: *std.Build.Module, json_mod: *std.Build.Module, log_mod: *std.Build.Module) *std.Build.Module {
+fn buildDockerModule(builder: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, options_mod: *std.Build.Module, protobuf_mod: *std.Build.Module, buildkit_mod: *std.Build.Module, json_mod: *std.Build.Module, report_mod: *std.Build.Module) *std.Build.Module {
     return builder.createModule(.{
         .root_source_file = builder.path(builder.pathResolve(&.{ "src", "docker.zig" })),
         .target = target,
@@ -124,14 +124,14 @@ fn buildDockerModule(builder: *std.Build, target: std.Build.ResolvedTarget, opti
             .{ .name = "buildkit", .module = buildkit_mod },
             .{ .name = "protobuf", .module = protobuf_mod },
             .{ .name = "json", .module = json_mod },
-            .{ .name = "log", .module = log_mod },
+            .{ .name = "report", .module = report_mod },
         },
     });
 }
 
-fn buildLogModule(builder: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, zlua_mod: *std.Build.Module) *std.Build.Module {
+fn buildReportModule(builder: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, zlua_mod: *std.Build.Module) *std.Build.Module {
     return builder.createModule(.{
-        .root_source_file = builder.path(builder.pathResolve(&.{ "src", "log.zig" })),
+        .root_source_file = builder.path(builder.pathResolve(&.{ "src", "report.zig" })),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -160,7 +160,7 @@ fn buildJsonModule(builder: *std.Build, target: std.Build.ResolvedTarget, optimi
     });
 }
 
-fn buildFfiModule(builder: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, options_mod: *std.Build.Module, translate_c_dep: *std.Build.Dependency, zlua_mod: *std.Build.Module, log_mod: *std.Build.Module) *std.Build.Module {
+fn buildFfiModule(builder: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, options_mod: *std.Build.Module, translate_c_dep: *std.Build.Dependency, zlua_mod: *std.Build.Module, report_mod: *std.Build.Module) *std.Build.Module {
     const aro_dep = translate_c_dep.builder.dependency("aro", .{ .target = target, .optimize = optimize });
     const libffi_dep = builder.dependency("libffi", .{ .target = target, .optimize = optimize });
 
@@ -184,13 +184,13 @@ fn buildFfiModule(builder: *std.Build, target: std.Build.ResolvedTarget, optimiz
             .{ .name = "build", .module = options_mod },
             .{ .name = "aro", .module = aro_dep.module("aro") },
             .{ .name = "zlua", .module = zlua_mod },
-            .{ .name = "log", .module = log_mod },
+            .{ .name = "report", .module = report_mod },
             .{ .name = "libffi", .module = translate_libffi.mod },
         },
     });
 }
 
-fn buildSchedulerModule(builder: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, docker_mod: *std.Build.Module, zlua_mod: *std.Build.Module, json_mod: *std.Build.Module, log_mod: *std.Build.Module) *std.Build.Module {
+fn buildSchedulerModule(builder: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, docker_mod: *std.Build.Module, zlua_mod: *std.Build.Module, json_mod: *std.Build.Module, report_mod: *std.Build.Module) *std.Build.Module {
     return builder.createModule(.{
         .root_source_file = builder.path(builder.pathResolve(&.{ "src", "scheduler.zig" })),
         .target = target,
@@ -199,12 +199,12 @@ fn buildSchedulerModule(builder: *std.Build, target: std.Build.ResolvedTarget, o
             .{ .name = "docker", .module = docker_mod },
             .{ .name = "zlua", .module = zlua_mod },
             .{ .name = "json", .module = json_mod },
-            .{ .name = "log", .module = log_mod },
+            .{ .name = "report", .module = report_mod },
         },
     });
 }
 
-fn buildScriptModule(builder: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, options_mod: *std.Build.Module, scheduler_mod: *std.Build.Module, ffi_mod: *std.Build.Module, zlua_mod: *std.Build.Module, json_mod: *std.Build.Module, log_mod: *std.Build.Module) *std.Build.Module {
+fn buildScriptModule(builder: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, options_mod: *std.Build.Module, scheduler_mod: *std.Build.Module, ffi_mod: *std.Build.Module, zlua_mod: *std.Build.Module, json_mod: *std.Build.Module, report_mod: *std.Build.Module) *std.Build.Module {
     return builder.createModule(.{
         .root_source_file = builder.path(builder.pathResolve(&.{ "src", "script.zig" })),
         .target = target,
@@ -212,7 +212,7 @@ fn buildScriptModule(builder: *std.Build, target: std.Build.ResolvedTarget, opti
         .imports = &.{
             .{ .name = "scheduler", .module = scheduler_mod },
             .{ .name = "build", .module = options_mod },
-            .{ .name = "log", .module = log_mod },
+            .{ .name = "report", .module = report_mod },
             .{ .name = "zlua", .module = zlua_mod },
             .{ .name = "ffi", .module = ffi_mod },
             .{ .name = "json", .module = json_mod },
@@ -220,7 +220,7 @@ fn buildScriptModule(builder: *std.Build, target: std.Build.ResolvedTarget, opti
     });
 }
 
-fn buildPackageModule(builder: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, options_mod: *std.Build.Module, script_mod: *std.Build.Module, log_mod: *std.Build.Module) *std.Build.Module {
+fn buildPackageModule(builder: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, options_mod: *std.Build.Module, script_mod: *std.Build.Module, report_mod: *std.Build.Module) *std.Build.Module {
     return builder.createModule(.{
         .root_source_file = builder.path(builder.pathResolve(&.{ "src", pkg_name ++ ".zig" })),
         .target = target,
@@ -228,25 +228,25 @@ fn buildPackageModule(builder: *std.Build, target: std.Build.ResolvedTarget, opt
         .imports = &.{
             .{ .name = "script", .module = script_mod },
             .{ .name = "build", .module = options_mod },
-            .{ .name = "log", .module = log_mod },
+            .{ .name = "report", .module = report_mod },
         },
     });
 }
 
-fn buildPackageExecutable(builder: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) !struct { *std.Build.Step.Compile, *std.Build.Step.InstallArtifact, *std.Build.Module, *std.Build.Module } {
+fn buildPackageExecutable(builder: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) !struct { *std.Build.Step.Compile, *std.Build.Step.InstallArtifact, *std.Build.Module, *std.Build.Module, *std.Build.Module } {
     const options_mod = buildOptionsModule(builder);
     const protobuf_dep = builder.dependency("protobuf", .{});
     const protobuf_mod = protobuf_dep.module("protobuf");
     const protobuf_compiler, const buildkit_mod = buildBuildkitModule(builder, target, optimize, protobuf_dep, protobuf_mod);
     const translate_c_dep = builder.dependency("translate_c", .{});
     const zlua_mod = buildZluaModule(builder, target, optimize);
-    const log_mod = buildLogModule(builder, target, optimize, zlua_mod);
+    const report_mod = buildReportModule(builder, target, optimize, zlua_mod);
     const json_mod = buildJsonModule(builder, target, optimize, zlua_mod);
-    const docker_mod = buildDockerModule(builder, target, optimize, options_mod, protobuf_mod, buildkit_mod, json_mod, log_mod);
-    const scheduler_mod = buildSchedulerModule(builder, target, optimize, docker_mod, zlua_mod, json_mod, log_mod);
-    const ffi_mod = buildFfiModule(builder, target, optimize, options_mod, translate_c_dep, zlua_mod, log_mod);
-    const script_mod = buildScriptModule(builder, target, optimize, options_mod, scheduler_mod, ffi_mod, zlua_mod, json_mod, log_mod);
-    const pkg_mod = buildPackageModule(builder, target, optimize, options_mod, script_mod, log_mod);
+    const docker_mod = buildDockerModule(builder, target, optimize, options_mod, protobuf_mod, buildkit_mod, json_mod, report_mod);
+    const scheduler_mod = buildSchedulerModule(builder, target, optimize, docker_mod, zlua_mod, json_mod, report_mod);
+    const ffi_mod = buildFfiModule(builder, target, optimize, options_mod, translate_c_dep, zlua_mod, report_mod);
+    const script_mod = buildScriptModule(builder, target, optimize, options_mod, scheduler_mod, ffi_mod, zlua_mod, json_mod, report_mod);
+    const pkg_mod = buildPackageModule(builder, target, optimize, options_mod, script_mod, report_mod);
 
     var pkg_exe = builder.addExecutable(.{
         .name = pkg_name,
@@ -258,21 +258,22 @@ fn buildPackageExecutable(builder: *std.Build, target: std.Build.ResolvedTarget,
     const pkg_install = builder.addInstallArtifact(pkg_exe, .{});
     builder.getInstallStep().dependOn(&pkg_install.step);
 
-    return .{ pkg_exe, pkg_install, zlua_mod, json_mod };
+    return .{ pkg_exe, pkg_install, zlua_mod, json_mod, report_mod };
 }
 
 pub fn build(builder: *std.Build) !void {
     const target = builder.standardTargetOptions(.{});
     const optimize = builder.standardOptimizeOption(.{}) orelse .debug;
-    const pkg_exe, const pkg_install, const zlua_mod, const json_mod = try buildPackageExecutable(builder, target, optimize);
+    const pkg_exe, const pkg_install, const zlua_mod, const json_mod, const report_mod = try buildPackageExecutable(builder, target, optimize);
 
     const test_step = builder.step("test", "Run tests");
     test_step.dependOn(&pkg_install.step);
 
-    //try runPackageExecutableTests(builder, test_step, pkg_exe);
+    try runPackageExecutableTests(builder, test_step, pkg_exe);
     try runLuaJitCompatibilityLayerTests(builder, test_step, pkg_exe);
     try runPackageFfiTests(builder, test_step, pkg_exe);
     try runJsonModuleTests(builder, test_step, zlua_mod, json_mod);
+    try runReportModuleTests(builder, test_step, report_mod);
 }
 
 const TestEnvironment = struct {
@@ -302,10 +303,11 @@ fn runPackageExecutableTest(builder: *std.Build, pkg_exe: *std.Build.Step.Compil
     var pkg_run: *std.Build.Step.Run = undefined;
     for (0..options.runs.len) |i| {
         pkg_run = builder.addRunArtifact(pkg_exe);
+        pkg_run.step.name = builder.fmt("run {s}/{s}.lua", .{ test_dir, pkg_name });
         pkg_run.has_side_effects = true;
         pkg_run.addArgs(options.args);
         pkg_run.setCwd(builder.path(builder.pathResolve(&.{ "tests", pkg_name, "integration", test_dir })));
-        pkg_run.expectExitCode((std.meta.stringToEnum(log.ExitCode, exit_code) orelse unreachable).backingInt());
+        pkg_run.expectExitCode((std.meta.stringToEnum(report.ExitCode, exit_code) orelse unreachable).backingInt());
         if (std.mem.eql(u8, exit_code, "ok")) {
             if (options.stderrEqual) |stderr| {
                 pkg_run.expectStdErrEqual(builder.fmt("{s}\n", .{stderr}));
@@ -360,9 +362,31 @@ fn runPackageExecutableTests(builder: *std.Build, test_step: *std.Build.Step, pk
     }
 }
 
-fn runJsonModuleTests(builder: *std.Build, test_step: *std.Build.Step, zlua_mod: *std.Build.Module, json_mod: *std.Build.Module) !void {
+fn runReportModuleTests(builder: *std.Build, test_step: *std.Build.Step, report_mod: *std.Build.Module) !void {
+    const tester_path = builder.pathResolve(&.{ "tests", pkg_name, "unit", "report", "tester.zig" });
     const tester_mod = builder.createModule(.{
-        .root_source_file = builder.path(builder.pathResolve(&.{ "tests", pkg_name, "unit", "json", "tester.zig" })),
+        .root_source_file = builder.path(tester_path),
+        .target = builder.graph.host,
+        .optimize = .debug,
+        .imports = &.{
+            .{ .name = "report", .module = report_mod },
+        },
+    });
+
+    const tester_exe = builder.addTest(.{
+        .name = "report_tester",
+        .root_module = tester_mod,
+    });
+    const tester = builder.addRunArtifact(tester_exe);
+    tester.step.name = builder.fmt("run {s}", .{tester_path});
+    tester.has_side_effects = true;
+    test_step.dependOn(&tester.step);
+}
+
+fn runJsonModuleTests(builder: *std.Build, test_step: *std.Build.Step, zlua_mod: *std.Build.Module, json_mod: *std.Build.Module) !void {
+    const tester_path = builder.pathResolve(&.{ "tests", pkg_name, "unit", "json", "tester.zig" });
+    const tester_mod = builder.createModule(.{
+        .root_source_file = builder.path(tester_path),
         .target = builder.graph.host,
         .optimize = .debug,
         .imports = &.{
@@ -377,6 +401,7 @@ fn runJsonModuleTests(builder: *std.Build, test_step: *std.Build.Step, zlua_mod:
     });
 
     var tester = builder.addRunArtifact(tester_exe);
+    tester.step.name = builder.fmt("run {s}", .{tester_path});
     tester.has_side_effects = true;
     tester.addFileArg2(builder.path(builder.pathResolve(&.{ "tests", pkg_name, "unit", "json", "test_suite.json" })), .{});
     tester.addFileArg2(builder.path(builder.pathResolve(&.{ "tests", pkg_name, "unit", "json", "test_suite.lua" })), .{});
@@ -398,10 +423,11 @@ fn runLuaJitCompatibilityLayerTests(builder: *std.Build, test_step: *std.Build.S
             .file => if (std.mem.eql(u8, entry.basename, pkg_name ++ ".lua")) {
                 var pkg_run = builder.addRunArtifact(pkg_exe);
                 const testdir_path = builder.pathResolve(&.{ "tests", "lj", std.fs.path.dirname(entry.path).? });
+                pkg_run.step.name = builder.fmt("run {s}/{s}.lua", .{ testdir_path, pkg_name });
                 pkg_run.has_side_effects = true;
                 pkg_run.addArgs(&.{ "testSuite", std.fs.path.relativeAlloc(builder.graph.arena, ".", null, testdir_path, "lj.lua") catch @panic("OOM") });
                 pkg_run.setCwd(builder.path(testdir_path));
-                pkg_run.expectExitCode(log.ExitCode.ok.backingInt());
+                pkg_run.expectExitCode(report.ExitCode.ok.backingInt());
                 _ = pkg_run.captureStdErr(.{});
                 test_step.dependOn(&pkg_run.step);
             },
@@ -422,10 +448,11 @@ fn runPackageFfiTests(builder: *std.Build, test_step: *std.Build.Step, pkg_exe: 
             .file => if (std.mem.eql(u8, entry.basename, pkg_name ++ ".lua")) {
                 var pkg_run = builder.addRunArtifact(pkg_exe);
                 const testdir_path = builder.pathResolve(&.{ "tests", "ffi", std.fs.path.dirname(entry.path).? });
+                pkg_run.step.name = builder.fmt("run {s}/{s}.lua", .{ testdir_path, pkg_name });
                 pkg_run.has_side_effects = true;
-                pkg_run.addArgs(&.{ "testSuite" });
+                pkg_run.addArgs(&.{"testSuite"});
                 pkg_run.setCwd(builder.path(testdir_path));
-                pkg_run.expectExitCode(log.ExitCode.ok.backingInt());
+                pkg_run.expectExitCode(report.ExitCode.ok.backingInt());
                 _ = pkg_run.captureStdErr(.{});
                 test_step.dependOn(&pkg_run.step);
             },

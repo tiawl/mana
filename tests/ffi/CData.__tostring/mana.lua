@@ -30,8 +30,8 @@ function build:testSuite()
     assert_eq(tostring(e), "cdata<uint64_t> 0", "tostring(0 as uint64_t)")
 
     -- Max u64 cannot be a precise Lua integer; build via libc strtoull.
-    local endptr_u = ffi.cdata(ffi.ctype("libc", "char *[1]"))
-    local max_u = ffi.call(ffi.C.libc.strtoull, cstr("18446744073709551615"), ffi.address_of(endptr_u), i(10))
+    local endptr_u = mana.ffi.cdata(mana.ffi.ctype("libc", "char *[1]"))
+    local max_u = mana.ffi.call(mana.ffi.C.libc.strtoull, cstr("18446744073709551615"), mana.ffi.address_of(endptr_u), i(10))
     local smax = tostring(max_u)
     assert_eq(smax, "cdata<uint64_t> 18446744073709551615", "tostring(max u64)")
   end
@@ -66,12 +66,12 @@ function build:testSuite()
 
   -- Enum: named constant when value matches; otherwise the raw number.
   do
-    local red = ffi.enum_from_int(color_t, i(1))
+    local red = mana.ffi.enum_from_int(color_t, i(1))
     local sred = tostring(red)
     assert_true(starts_with(sred, "cdata<enum color>"), "tostring(enum) uses 'enum color'")
     assert_true(contains(sred, "COLOR_RED"), "tostring(COLOR_RED) shows enumerator name")
 
-    local unknown = ffi.enum_from_int(color_t, i(99))
+    local unknown = mana.ffi.enum_from_int(color_t, i(99))
     local su = tostring(unknown)
     assert_true(starts_with(su, "cdata<enum color>"), "tostring(unknown enum) still typed")
     assert_true(contains(su, " 99"), "tostring(unknown enum) falls back to numeric value")
@@ -79,24 +79,24 @@ function build:testSuite()
 
   -- Pointers: NULL or 0xADDR (no trailing type decoration on the value).
   do
-    local null_p = ffi.cdata(ffi.ctype("libc", "void *"))
+    local null_p = mana.ffi.cdata(mana.ffi.ctype("libc", "void *"))
     -- Fresh cdata is zeroed => NULL.
     local sn = tostring(null_p)
     assert_true(starts_with(sn, "cdata<"), "tostring(NULL ptr) starts with cdata<")
     assert_true(contains(sn, "NULL"), "tostring(NULL ptr) shows NULL")
 
-    local ptr = ffi.call(ffi.C.libc.malloc, sz(16))
+    local ptr = mana.ffi.call(mana.ffi.C.libc.malloc, sz(16))
     local sptr = tostring(ptr)
     assert_true(starts_with(sptr, "cdata<"), "tostring(malloc ptr) starts with cdata<")
     assert_match(sptr, "0x%x+", "tostring(malloc ptr) shows hex address")
     assert_true(not contains(sptr, "NULL"), "tostring(malloc ptr) is not NULL")
-    ffi.call(ffi.C.libc.free, ptr)
+    mana.ffi.call(mana.ffi.C.libc.free, ptr)
   end
 
   -- Arrays: element-wise dump, truncation past tostring_max_elems (64).
   -- Element type may be the typedef (int32_t) or the canonical base (int).
   do
-    local arr = ffi.arr_from_table(ffi.ctype("types", "int32_t[4]"), {
+    local arr = mana.ffi.arr_from_table(mana.ffi.ctype("types", "int32_t[4]"), {
       i32(10), i32(20), i32(30), i32(40),
     })
     local sarr = tostring(arr)
@@ -118,7 +118,7 @@ function build:testSuite()
 
     -- Zero-filled single-element array still pretty-prints (ctype cannot
     -- form T[0] via __typeof__((T[0]){0}) - Aro rejects that initializer).
-    local one = ffi.cdata(ffi.ctype("types", "int32_t[1]"))
+    local one = mana.ffi.cdata(mana.ffi.ctype("types", "int32_t[1]"))
     local sone = tostring(one)
     assert_true(
       array_type_ok(sone, "int32_t", 1) or array_type_ok(sone, "int", 1),
@@ -130,10 +130,10 @@ function build:testSuite()
     )
 
     -- Truncation: arrays longer than 64 elements end with ", ..."
-    local big_ct = ffi.ctype("types", "uint8_t[80]")
-    local big = ffi.cdata(big_ct)
+    local big_ct = mana.ffi.ctype("types", "uint8_t[80]")
+    local big = mana.ffi.cdata(big_ct)
     for idx = 0, 79 do
-      ffi.arr_new_index(big, idx, u8(idx % 256))
+      mana.ffi.arr_new_index(big, idx, u8(idx % 256))
     end
     local sbig = tostring(big)
     assert_true(
@@ -164,7 +164,7 @@ function build:testSuite()
   -- Vectors: same sequence pretty-print; display_name yields
   -- "int __vector[4] v4si" style when a typedef name is available.
   do
-    local v = ffi.vec_from_table(v4si_t, { i32(1), i32(2), i32(3), i32(4) })
+    local v = mana.ffi.vec_from_table(v4si_t, { i32(1), i32(2), i32(3), i32(4) })
     local sv = tostring(v)
     assert_true(starts_with(sv, "cdata<"), "tostring(vector) starts with cdata<")
     -- Prefer the named vector spelling when display_name is set.
@@ -182,7 +182,7 @@ function build:testSuite()
 
   -- Structs: "{ field = cdata<T> value, ... }" with struct tag in the type.
   do
-    local p = ffi.struct_from_table(point2_t, { x = i32(10), y = i32(-20) })
+    local p = mana.ffi.struct_from_table(point2_t, { x = i32(10), y = i32(-20) })
     local sp = tostring(p)
     assert_true(starts_with(sp, "cdata<struct point2>"), "tostring(struct) uses 'struct point2'")
     assert_true(
@@ -195,8 +195,8 @@ function build:testSuite()
     )
 
     -- Nested struct: outer fields + nested record as cdata<struct ...> { ... }.
-    local r = ffi.struct_from_table(rect_t, {
-      origin = ffi.struct_from_table(point2_t, { x = i32(1), y = i32(2) }),
+    local r = mana.ffi.struct_from_table(rect_t, {
+      origin = mana.ffi.struct_from_table(point2_t, { x = i32(1), y = i32(2) }),
       width = i32(3),
       height = i32(4),
     })
@@ -215,20 +215,20 @@ function build:testSuite()
 
   -- Unions: only the active member (last union_new_index), else first named.
   do
-    local u = ffi.cdata(i32f32_t)
+    local u = mana.ffi.cdata(i32f32_t)
     -- Fresh union, no write yet: first named field ("i").
     local su0 = tostring(u)
     assert_true(starts_with(su0, "cdata<union i32f32>"), "tostring(union) uses 'union i32f32'")
     assert_true(contains(su0, "i = "), "tostring(fresh union) shows first field i")
     assert_true(not contains(su0, "f = "), "tostring(fresh union) hides inactive f")
 
-    ffi.union_new_index(u, "f", f(3.25))
+    mana.ffi.union_new_index(u, "f", f(3.25))
     local su1 = tostring(u)
     assert_true(contains(su1, "f = "), "tostring(union) after write shows active f")
     assert_true(not contains(su1, "i = "), "tostring(union) after write hides i")
     assert_match(su1, "3%.25", "tostring(union) active float value")
 
-    ffi.union_new_index(u, "i", i32(99))
+    mana.ffi.union_new_index(u, "i", i32(99))
     local su2 = tostring(u)
     assert_true(
       contains(su2, "i = cdata<int32_t> 99") or contains(su2, "i = cdata<int> 99"),
@@ -241,9 +241,9 @@ function build:testSuite()
   -- collapse to "{...}".
   do
     -- struct nested { struct rect r; int32_t tag; }
-    local deep = ffi.struct_from_table(nested_t, {
-      r = ffi.struct_from_table(rect_t, {
-        origin = ffi.struct_from_table(point2_t, { x = i32(1), y = i32(2) }),
+    local deep = mana.ffi.struct_from_table(nested_t, {
+      r = mana.ffi.struct_from_table(rect_t, {
+        origin = mana.ffi.struct_from_table(point2_t, { x = i32(1), y = i32(2) }),
         width = i32(3),
         height = i32(4),
       }),
@@ -265,17 +265,17 @@ function build:testSuite()
   -- Flexible / VLA trailing member: shown as "field = [N]", not contents.
   do
     -- Declare a one-off VLS type in a private namespace.
-    ffi.namespace("tostring_vls")
-    ffi.cdef("tostring_vls", [[
+    mana.ffi.namespace("tostring_vls")
+    mana.ffi.cdef("tostring_vls", [[
       typedef int int32_t;
       struct vls_demo {
         int32_t len;
         int32_t data[];
       };
     ]])
-    local vls_ct = ffi.ctype("tostring_vls", "struct vls_demo")
-    -- Allocate with 3 trailing elements via ffi.cdata(ct, nelem).
-    local ok_vls, vls = pcall(ffi.cdata, vls_ct, 3)
+    local vls_ct = mana.ffi.ctype("tostring_vls", "struct vls_demo")
+    -- Allocate with 3 trailing elements via mana.ffi.cdata(ct, nelem).
+    local ok_vls, vls = pcall(mana.ffi.cdata, vls_ct, 3)
     if ok_vls then
       local svls = tostring(vls)
       assert_true(starts_with(svls, "cdata<struct vls_demo>"), "tostring(vls) type")
@@ -291,18 +291,18 @@ function build:testSuite()
 
   -- Metatype __tostring override wins over the default formatter.
   do
-    local mt_ct = ffi.metatype(point2_t, {
+    local mt_ct = mana.ffi.metatype(point2_t, {
       __tostring = function(p)
-        return string.format("Point(%s,%s)", tostring(cval(ffi.struct_index(p, "x"))),
-          tostring(cval(ffi.struct_index(p, "y"))))
+        return string.format("Point(%s,%s)", tostring(cval(mana.ffi.struct_index(p, "x"))),
+          tostring(cval(mana.ffi.struct_index(p, "y"))))
       end,
     })
-    local p = ffi.struct_from_table(mt_ct, { x = i32(6), y = i32(8) })
+    local p = mana.ffi.struct_from_table(mt_ct, { x = i32(6), y = i32(8) })
     assert_eq(tostring(p), "Point(6,8)", "metatype __tostring override")
 
     -- Clearing metatype restores default pretty-printer.
-    ffi.clear_metatype(point2_t)
-    local p2 = ffi.struct_from_table(point2_t, { x = i32(6), y = i32(8) })
+    mana.ffi.clear_metatype(point2_t)
+    local p2 = mana.ffi.struct_from_table(point2_t, { x = i32(6), y = i32(8) })
     local sp2 = tostring(p2)
     assert_true(starts_with(sp2, "cdata<struct point2>"), "default tostring restored after clear_metatype")
     assert_true(
@@ -313,7 +313,7 @@ function build:testSuite()
 
   -- Edge: function pointer cdata prints as address (no call).
   do
-    local fp = ffi.C.libc.abs
+    local fp = mana.ffi.C.libc.abs
     local sfp = tostring(fp)
     assert_true(starts_with(sfp, "cdata<"), "tostring(fn ptr) starts with cdata<")
     assert_match(sfp, "0x%x+", "tostring(fn ptr) shows address")
@@ -321,14 +321,14 @@ function build:testSuite()
 
   -- Error cases for tostring helper if exposed as ffi API
   do
-    -- tostring metamethod on non-cdata should not use ffi path; if ffi.tostring exists:
-    if type(ffi.tostring) == "function" then
-      assert_fails("FfiCdataToStringMissingArg", ffi.tostring)
-      assert_fails("FfiCdataToStringBadArg", ffi.tostring, 123)
-      assert_fails("FfiCdataToStringBadArg", ffi.tostring, {})
-      assert_fails("FfiCdataToStringBadArg", ffi.tostring, "x")
+    -- tostring metamethod on non-cdata should not use ffi path; if mana.ffi.tostring exists:
+    if type(mana.ffi.tostring) == "function" then
+      assert_fails("FfiCdataToStringMissingArg", mana.ffi.tostring)
+      assert_fails("FfiCdataToStringBadArg", mana.ffi.tostring, 123)
+      assert_fails("FfiCdataToStringBadArg", mana.ffi.tostring, {})
+      assert_fails("FfiCdataToStringBadArg", mana.ffi.tostring, "x")
     end
-    io.stderr:write("[ok] tostring error cases (if ffi.tostring present)\n")
+    io.stderr:write("[ok] tostring error cases (if mana.ffi.tostring present)\n")
   end
 
   -- scalar / pointer / array tostring shapes
@@ -336,7 +336,7 @@ function build:testSuite()
     local i = i32(42)
     local si = tostring(i)
     assert_true(type(si) == "string" and #si > 0, "tostring(int cdata) non-empty")
-    local p = ffi.ptr_cast(void_ptr_t, ffi.NULL)
+    local p = mana.ffi.ptr_cast(void_ptr_t, mana.ffi.NULL)
     local sp = tostring(p)
     assert_true(type(sp) == "string" and sp:find("cdata") ~= nil, "tostring(NULL) mentions cdata")
     local a = i32_arr(2, {1, 2})

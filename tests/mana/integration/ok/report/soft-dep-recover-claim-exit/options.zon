@@ -1,0 +1,11 @@
+.{
+    .args = .{
+        "hello",
+    },
+    .stderrMatch =
+    \\RECOVERED error_id=RunContextLuaResumeThread
+    ,
+    .runs = .{
+        .{},
+    },
+}

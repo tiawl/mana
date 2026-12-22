@@ -103,7 +103,7 @@ pub fn setGlobals(vm: *zlua.Lua) void {
 pub fn free(gpa: std.mem.Allocator, jv: *std.json.Value) void {
     const Frame = struct {
         value: *std.json.Value,
-        /// When true, children have been pushed; deinit the container and pop.
+        // When true, children have been pushed; deinit the container and pop.
         finishing: bool,
     };
 
@@ -693,16 +693,16 @@ pub fn fromLua(vm: *zlua.Lua, index: i32) !std.json.Value {
     }
 }
 
-/// Convert a Lua value into a refcounted document.
-///
-/// When `index` is a root `View` (pointing at the whole `Ref` document),
-/// this retains the existing `Ref` and returns it - no deep copy.  Nested
-/// Views (sub-trees) still clone the pointed-to sub-tree into a new `Ref`.
-/// Non-View values go through `fromLua` then `Ref.init`.
-///
-/// Prefer this over `fromLua` + `Ref.init` when the result will be stored as
-/// a task output or otherwise shared, so scripts that return dependency
-/// outputs unchanged avoid an O(tree) clone.
+// Convert a Lua value into a refcounted document.
+//
+// When `index` is a root `View` (pointing at the whole `Ref` document),
+// this retains the existing `Ref` and returns it - no deep copy.  Nested
+// Views (sub-trees) still clone the pointed-to sub-tree into a new `Ref`.
+// Non-View values go through `fromLua` then `Ref.init`.
+//
+// Prefer this over `fromLua` + `Ref.init` when the result will be stored as
+// a task output or otherwise shared, so scripts that return dependency
+// outputs unchanged avoid an O(tree) clone.
 pub fn fromLuaToRef(vm: *zlua.Lua, index: i32) (std.mem.Allocator.Error || error{ UnsupportedLuaType, UnsupportedLuaKeyType, ExpectedString, ExpectedInteger, ExpectedNumber })!*Ref {
     const idx = vm.absIndex(index);
     const gpa = vm.allocator();

@@ -1,22 +1,21 @@
-function run:hello(outputs, build_data)
-    io.stderr:write(outputs.get_docker_version[1].Platform.Name .. "\n")
-    io.stderr:write("Hello world !\n")
-    io.stderr:write(build_data.sent.."\n")
-    return {
-        hello = "world"
-    }
-end
-
-function run:getPlatform(outputs, build_data)
-    io.stderr:write(outputs.get_docker_version[1].Platform.Name .. "\n")
-end
+-- Happy path: Docker version task plus custom tasks that consume its output
+-- and a build_data payload.  No extra CLI args beyond the rule name.
 
 function build:getPlatform()
     local build_data = { sent = "to run context" }
-    newDockerRestTask("get_docker_version", "v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
-    newCustomTask("get_platform", run.getPlatform, nil)
-    taskDependsOn("get_platform", "get_docker_version")
-    newCustomTask("hello_world", run.hello, build_data)
-    taskDependsOn("hello_world", "get_docker_version")
-    taskDependsOn("get_platform", "hello_world")
+    local get_docker_version = mana.build.add_docker_rest_task("v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
+    local get_platform = mana.build.add_custom_task(function(self, build_data)
+        io.stderr:write(get_docker_version.output[1].Platform.Name .. "\n")
+    end, nil)
+    get_platform:depends_on(get_docker_version)
+    local hello_world = mana.build.add_custom_task(function(self, build_data)
+        io.stderr:write(get_docker_version.output[1].Platform.Name .. "\n")
+        io.stderr:write("Hello world !\n")
+        io.stderr:write(build_data.sent.."\n")
+        return {
+            hello = "world"
+        }
+    end, build_data)
+    hello_world:depends_on(get_docker_version)
+    get_platform:depends_on(hello_world)
 end

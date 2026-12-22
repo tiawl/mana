@@ -2,15 +2,17 @@
 //! configuration.
 //!
 //! Loads the user's `mana.lua` (or Teal) script, exposes a restricted API
-//! during the *build* context (task registration, dependency declaration,
-//! mutex creation) and a different API during the *run* context (Docker
-//! calls, mutex locking, custom-task execution).  Also wires the custom FFI
-//! and JSON helpers into the Lua VM.
+//! under the `mana` namespace during the *build* context
+//! (`mana.build.add_*_task` / `mana.build.add_mutex` constructors that return
+//! `Task` and `Mutex` userdata; dependencies via `Task:depends_on`) and a
+//! different API during the *run* context (`mana.run.call_docker_*`,
+//! `Mutex:lock` / `Mutex:unlock`, custom-task execution).  Also wires the
+//! custom FFI (`mana.ffi`) and JSON helpers into the Lua VM.
 
 const std = @import("std");
 const zlua = @import("zlua");
 const json = @import("json");
-const log = @import("log");
+const report = @import("report");
 const scheduler = @import("scheduler");
 const build_options = @import("build");
 
@@ -19,63 +21,10 @@ const user_config = struct {
     const teal = build_options.name ++ ".tl";
 };
 
-// Wrap a host allocator so that every alloc / free / resize leaves the
-// thread-local errno unchanged.  The stock Lua VM (and its internal
-// allocations during ordinary bytecode execution) otherwise clobber errno
-// and break the practical guarantee that a C call's errno remains visible
-// to the next Lua statement - the same guarantee LuaJIT provides.
-const ErrnoPreservingAllocator = struct {
-    underlying: std.mem.Allocator,
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-        const self: *ErrnoPreservingAllocator = @ptrCast(@alignCast(ctx));
-        const saved = lua.ffi.errnoSave();
-        defer lua.ffi.errnoRestore(saved);
-        return self.underlying.rawAlloc(len, alignment, ret_addr);
-    }
-
-    fn resize(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-        const self: *ErrnoPreservingAllocator = @ptrCast(@alignCast(ctx));
-        const saved = lua.ffi.errnoSave();
-        defer lua.ffi.errnoRestore(saved);
-        return self.underlying.rawResize(buf, alignment, new_len, ret_addr);
-    }
-
-    fn remap(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-        const self: *ErrnoPreservingAllocator = @ptrCast(@alignCast(ctx));
-        const saved = lua.ffi.errnoSave();
-        defer lua.ffi.errnoRestore(saved);
-        return self.underlying.rawRemap(buf, alignment, new_len, ret_addr);
-    }
-
-    fn free(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-        const self: *ErrnoPreservingAllocator = @ptrCast(@alignCast(ctx));
-        const saved = lua.ffi.errnoSave();
-        defer lua.ffi.errnoRestore(saved);
-        self.underlying.rawFree(buf, alignment, ret_addr);
-    }
-
-    const vtable: std.mem.Allocator.VTable = .{
-        .alloc = alloc,
-        .resize = resize,
-        .remap = remap,
-        .free = free,
-    };
-
-    fn allocator(self: *ErrnoPreservingAllocator) std.mem.Allocator {
-        return .{
-            .ptr = self,
-            .vtable = &vtable,
-        };
-    }
-};
-
-var errno_preserving_allocator_instance: ErrnoPreservingAllocator = undefined;
-
 var singleton: Script = undefined;
 
-pub fn init(arena_instance: *std.heap.ArenaAllocator, gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ, pool_size: usize) void {
-    singleton.init(arena_instance, gpa, io, environ, pool_size);
+pub fn init(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ, pool_size: usize) void {
+    singleton.init(gpa, io, environ, pool_size);
 }
 
 pub fn deinit() void {
@@ -86,8 +35,8 @@ pub fn build(rule: [:0]const u8, args: []const []const u8) void {
     singleton.build(rule, args);
 }
 
-pub fn run() void {
-    singleton.run();
+pub fn run() report.ExitCode {
+    return singleton.run();
 }
 
 // Thin CFunction wrappers that forward into the Script singleton.
@@ -119,6 +68,58 @@ const lua = struct {
         const __tostring = zlua.wrap(@This().Inner.__tostring);
     };
 
+    // Metamethods / methods for the `Task` userdata returned by new*Task.
+    const task = struct {
+        const Inner = struct {
+            fn __index(vm: *zlua.Lua) i32 {
+                return singleton.taskIndex(vm);
+            }
+
+            fn __tostring(vm: *zlua.Lua) i32 {
+                return singleton.taskToString(vm);
+            }
+
+            fn dependsOn(vm: *zlua.Lua) i32 {
+                return singleton.taskDependsOnMethod(vm);
+            }
+
+            fn runsAfter(vm: *zlua.Lua) i32 {
+                return singleton.taskRunsAfterMethod(vm);
+            }
+        };
+
+        const __index = zlua.wrap(@This().Inner.__index);
+        const __tostring = zlua.wrap(@This().Inner.__tostring);
+        const dependsOn = zlua.wrap(@This().Inner.dependsOn);
+        const runsAfter = zlua.wrap(@This().Inner.runsAfter);
+    };
+
+    // Metamethods / methods for the `Mutex` userdata returned by newMutex.
+    const mutex = struct {
+        const Inner = struct {
+            fn __index(vm: *zlua.Lua) i32 {
+                return singleton.mutexIndex(vm);
+            }
+
+            fn __tostring(vm: *zlua.Lua) i32 {
+                return singleton.mutexToString(vm);
+            }
+
+            fn lock(vm: *zlua.Lua) i32 {
+                return singleton.mutexLockMethod(vm);
+            }
+
+            fn unlock(vm: *zlua.Lua) i32 {
+                return singleton.mutexUnlockMethod(vm);
+            }
+        };
+
+        const __index = zlua.wrap(@This().Inner.__index);
+        const __tostring = zlua.wrap(@This().Inner.__tostring);
+        const lock = zlua.wrap(@This().Inner.lock);
+        const unlock = zlua.wrap(@This().Inner.unlock);
+    };
+
     const Inner = struct {
         // Stubs installed under the *opposite* context's function names so
         // that calling a run-only API during build (or vice-versa) raises a
@@ -139,10 +140,6 @@ const lua = struct {
             return singleton.dockerBuildkit(vm);
         }
 
-        fn taskDependsOn(vm: *zlua.Lua) i32 {
-            return singleton.taskDependsOn(vm);
-        }
-
         fn newDockerRestTask(vm: *zlua.Lua) i32 {
             return singleton.newDockerRestTask(vm);
         }
@@ -158,27 +155,27 @@ const lua = struct {
         fn newMutex(vm: *zlua.Lua) i32 {
             return singleton.newMutex(vm);
         }
-
-        fn lockMutex(vm: *zlua.Lua) i32 {
-            return singleton.lockMutex(vm);
-        }
-
-        fn unlockMutex(vm: *zlua.Lua) i32 {
-            return singleton.unlockMutex(vm);
-        }
     };
 
     const buildWrongContext = zlua.wrap(@This().Inner.buildWrongContext);
     const runWrongContext = zlua.wrap(@This().Inner.runWrongContext);
     const dockerRest = zlua.wrap(@This().Inner.dockerRest);
     const dockerBuildkit = zlua.wrap(@This().Inner.dockerBuildkit);
-    const taskDependsOn = zlua.wrap(@This().Inner.taskDependsOn);
     const newDockerRestTask = zlua.wrap(@This().Inner.newDockerRestTask);
     const newDockerBuildkitTask = zlua.wrap(@This().Inner.newDockerBuildkitTask);
     const newCustomTask = zlua.wrap(@This().Inner.newCustomTask);
     const newMutex = zlua.wrap(@This().Inner.newMutex);
-    const lockMutex = zlua.wrap(@This().Inner.lockMutex);
-    const unlockMutex = zlua.wrap(@This().Inner.unlockMutex);
+};
+
+// Opaque handles stored inside Lua userdata.
+const TaskHandle = struct {
+    // Borrowed pointer to the scheduler DAG node; stable for the process
+    // lifetime (tasks are never removed after registration).
+    node: *scheduler.Task,
+};
+
+const MutexHandle = struct {
+    index: u32,
 };
 
 // Validates a Docker API version string of the form `vMAJOR.MINOR`.
@@ -191,39 +188,48 @@ fn validateDockerApiVersion(api_version: []const u8) enum { ok, missing_v_prefix
     return .ok;
 }
 
-// Owns the main Lua VM, registry references, and named mutexes used to
+// Owns the main Lua VM, registry references, and mutex slots used to
 // serialise access to Lua globals across concurrent custom tasks.
 //
-// Named mutexes use a dense layout: a StringHashMap maps each name to a
-// stable u32 index, while the actual `std.Io.Mutex` values live in a
-// contiguous ArrayList.  This keeps lock/unlock traffic on tightly packed
-// slots (better cache behaviour when many mutexes exist) and shrinks the
-// hash-map value from a full Mutex to a u32.  Mutexes are only created in
-// the build context and never removed, so indices stay stable for the run.
+// Mutexes are anonymous dense slots: each `newMutex()` allocates the next
+// index in `mutex_slots` and returns a `Mutex` userdata holding that index.
+// Tasks are likewise anonymous at construction: each `new*Task()` gets an
+// auto-generated stable id (`task_N`) used for the DAG, reports, and the
+// `outputs` table key; the constructor returns a `Task` userdata so scripts
+// express dependencies via `:depends_on` and read results via `.output` / `.status` / `.error_id`.
+// Mutexes and tasks are only created in the build context and never removed,
+// so indices and ids stay stable for the run.
 const Script = struct {
-    arena: *std.heap.ArenaAllocator,
     gpa: std.mem.Allocator,
     io: std.Io,
     vm: *zlua.Lua,
     refs: std.ArrayList(i32),
-    mutex_names: std.StringHashMap(u32),
     mutex_slots: std.ArrayList(std.Io.Mutex),
+    // Auto-incremented counter used to mint unique task ids (`task_N`).
+    next_task_seq: u32,
+    // True after the build context finishes and the run context begins.
+    // Task methods that mutate the DAG refuse to run when this is set;
+    // mutex lock/unlock refuse when it is clear.
+    in_run: bool,
+    // Registry ref of the user `report` function, or `ref_nil` if absent.
+    report_ref: i32,
 
-    pub fn init(self: *@This(), arena_instance: *std.heap.ArenaAllocator, gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ, pool_size: usize) void {
-        scheduler.init(arena_instance, gpa, io, environ, pool_size);
-        lua.ffi.init(arena_instance, gpa, io, environ);
-        self.arena = arena_instance;
+    pub fn init(self: *@This(), gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ, pool_size: usize) void {
+        scheduler.init(gpa, io, environ, pool_size);
+        lua.ffi.init(gpa, io, environ);
         self.gpa = gpa;
         self.io = io;
-        // Lua's own allocations (during bytecode, GC, stack growth, ...) must
-        // not clobber errno left by a foreign call.  Route the VM through an
-        // errno-preserving wrapper around the host GPA.
-        errno_preserving_allocator_instance = .{ .underlying = gpa };
-        self.vm = zlua.Lua.init(errno_preserving_allocator_instance.allocator()) catch |err| log.fatal(err, "Occured when initializing main Lua VM", .{});
+        // The Lua VM uses the host GPA directly.  Errno after a foreign call
+        // is preserved by mana's FFI layer (snapshot at ffi_call + save/restore
+        // around host allocations such as allocAligned), not by wrapping every
+        // VM frealloc.  See src/ffi.zig "errno model".
+        self.vm = zlua.Lua.init(gpa) catch |err| report.fatal(err, "Occured when initializing main Lua VM", .{});
         self.vm.openLibs();
         self.refs = .empty;
-        self.mutex_names = .init(self.gpa);
         self.mutex_slots = .empty;
+        self.next_task_seq = 0;
+        self.in_run = false;
+        self.report_ref = zlua.ref_nil;
         // Pool size matches the Io async limit used in main
         // so concurrent custom tasks can each hold a coroutine without
         // unbounded growth.  Must run after openLibs so threads inherit libs.
@@ -231,12 +237,14 @@ const Script = struct {
     }
 
     pub fn deinit(self: *@This()) void {
+        report.clear();
+        if (self.report_ref != zlua.ref_nil) {
+            self.vm.unref(zlua.registry_index, self.report_ref);
+            self.report_ref = zlua.ref_nil;
+        }
         if (user_config_script.len > 0) self.gpa.free(user_config_script);
         for (0..self.refs.items.len) |i| self.vm.unref(zlua.registry_index, self.refs.items[i]);
         self.refs.deinit(self.gpa);
-        var it = self.mutex_names.keyIterator();
-        while (it.next()) |key| self.gpa.free(key.*);
-        self.mutex_names.deinit();
         self.mutex_slots.deinit(self.gpa);
         // Unref pooled threads while the main VM is still alive, then close VM.
         scheduler.deinit();
@@ -246,66 +254,147 @@ const Script = struct {
 
     var user_config_script: [:0]const u8 = "";
 
+    // Static context installed into report.zig when the user defines `report`.
+    // `userdata` points at the Script singleton so the callback can reach the VM.
+    var report_context: report.Context = .{
+        .userdata = undefined,
+        .call = callUserReport,
+    };
+
+    fn callUserReport(ctx: *report.Context, level: []const u8, id: []const u8, message: []const u8, details: []const u8, exit_code: ?u8) report.Action {
+        const self: *Script = @ptrCast(@alignCast(ctx.userdata));
+        if (self.report_ref == zlua.ref_nil) return .default;
+
+        const vm = self.vm;
+        const top = vm.getTop();
+        defer vm.setTop(top);
+
+        // report(rec)
+        _ = vm.getIndexRaw(zlua.registry_index, self.report_ref);
+
+        // Build the record table:
+        //   { level, id, message, details [, exit_code] }
+        vm.createTable(0, 5);
+        const rec = vm.getTop();
+
+        _ = vm.pushString(level);
+        vm.setField(rec, "level");
+        _ = vm.pushString(id);
+        vm.setField(rec, "id");
+        _ = vm.pushString(message);
+        vm.setField(rec, "message");
+        _ = vm.pushString(details);
+        vm.setField(rec, "details");
+        if (exit_code) |code| {
+            vm.pushInteger(@intCast(code));
+            vm.setField(rec, "exit_code");
+        }
+
+        vm.protectedCall(.{ .args = 1, .results = 1 }) catch {
+            // Callback failure must not recurse into report; fall back silently
+            // to the default printer for this record.
+            if (vm.getTop() > top) vm.pop(@intCast(vm.getTop() - top));
+            return .default;
+        };
+
+        // Integer return codes: 0/nil ->  default, 1 ->  handled, 2 ->  claim_exit.
+        const action: report.Action = blk: {
+            if (vm.getTop() == top) break :blk .default;
+            if (vm.typeOf(-1) != .number) {
+                vm.pop(1);
+                break :blk .default;
+            }
+            const n: i32 = @intCast(vm.toInteger(-1) catch 0);
+            vm.pop(1);
+            break :blk .fromInt(n);
+        };
+        return action;
+    }
+
+    // If the user defined a global `report` function, keep a registry ref and
+    // install it as the log report context.  Non-function values are ignored.
+    fn bindReportCallback(self: *@This()) void {
+        _ = self.vm.getGlobal("report");
+        if (self.vm.typeOf(-1) != .function) {
+            self.vm.pop(1);
+            return;
+        }
+        if (self.report_ref != zlua.ref_nil) {
+            self.vm.unref(zlua.registry_index, self.report_ref);
+        }
+        self.report_ref = self.vm.ref(zlua.registry_index);
+        report_context.userdata = self;
+        report.install(&report_context, self.io);
+    }
+
     // Build context: load the user script, install the *build-only* Lua API,
     // then invoke the named rule function so it can register tasks and
     // declare dependencies.
     //
-    // Run-only globals (dockerRest, dockerBuildkit, lockMutex, unlockMutex)
-    // are intentionally bound to buildWrongContext so misuse is caught early.
-    // Build-only globals (taskDependsOn, new*Task, newMutex) are the real
-    // implementations.  Stack-index constants below document the relative
-    // positions used while constructing the err / build / run metatables.
-    pub fn build(self: @This(), rule: [:0]const u8, args: []const []const u8) void {
-        if (rule.len == 0) log.err(error.EmptyRule, "Empty rule", .{});
+    // Run-only globals (dockerRest, dockerBuildkit) are intentionally bound
+    // to buildWrongContext so misuse is caught early.  Build-only globals
+    // (new*Task, newMutex) are the real implementations; dependency and
+    // mutex lock/unlock are methods on the returned Task / Mutex objects.
+    // Stack-index constants below document the relative positions used while
+    // constructing the err / Task / Mutex / build / run metatables.
+    pub fn build(self: *@This(), rule: [:0]const u8, args: []const []const u8) void {
+        if (rule.len == 0) report.err(error.EmptyRule, "Empty rule", .{});
 
         const cwd = std.Io.Dir.cwd();
         if (user_config_script.len > 0) self.gpa.free(user_config_script);
         user_config_script = cwd.readFileAllocOptions(self.io, user_config.lua, self.gpa, .unlimited, .of(u8), 0) catch |err| switch (err) {
-            error.AccessDenied => log.err(error.ScriptAccessDenied, "Not allowed to read " ++ user_config.lua, .{}),
-            error.IsDir => log.err(error.ScriptIsDir, user_config.lua ++ " should be a file", .{}),
-            error.FileNotFound => log.err(error.ScriptMissing, "Did not found " ++ user_config.lua, .{}),
-            error.SymLinkLoop => log.err(error.ScriptSymLinkLoop, user_config.lua ++ " is a loop symlink", .{}),
-            else => log.fatal(err, "Occured when reading " ++ user_config.lua, .{}),
+            error.AccessDenied => report.err(error.ScriptAccessDenied, "Not allowed to read " ++ user_config.lua, .{}),
+            error.IsDir => report.err(error.ScriptIsDir, user_config.lua ++ " should be a file", .{}),
+            error.FileNotFound => report.err(error.ScriptMissing, "Did not found " ++ user_config.lua, .{}),
+            error.SymLinkLoop => report.err(error.ScriptSymLinkLoop, user_config.lua ++ " is a loop symlink", .{}),
+            else => report.fatal(err, "Occured when reading " ++ user_config.lua, .{}),
         };
         errdefer self.gpa.free(user_config_script);
 
         const call_script = self.gpa.print(
             \\builder:{s}()
-        , .{rule}) catch |err| log.fatal(err, "Occured when formatting calling script", .{});
+        , .{rule}) catch |err| report.fatal(err, "Occured when formatting calling script", .{});
         defer self.gpa.free(call_script);
 
-        self.vm.pushAny(args) catch |err| log.fatal(err, "Occured when pushing args to main Lua VM stack", .{});
+        self.vm.pushAny(args) catch |err| report.fatal(err, "Occured when pushing args to main Lua VM stack", .{});
         self.vm.setGlobal("arg");
         json.setGlobals(self.vm);
 
-        // --- install build-context API surface ---
-        // Run-only functions -> wrong-context stubs
-        self.vm.pushFunction(lua.buildWrongContext);
-        self.vm.setGlobal("dockerRest");
-        self.vm.pushFunction(lua.buildWrongContext);
-        self.vm.setGlobal("dockerBuildkit");
-        self.vm.pushFunction(lua.buildWrongContext);
-        self.vm.setGlobal("lockMutex");
-        self.vm.pushFunction(lua.buildWrongContext);
-        self.vm.setGlobal("unlockMutex");
+        // --- install build-context API surface under mana.{build,run,ffi} ---
+        // Ensure the top-level mana table exists (ffi.setBuildGlobals will also
+        // attach mana.ffi to it).
+        self.vm.newTable();
+        self.vm.setGlobal("mana");
 
-        // Build-only functions -> real implementations
-        self.vm.pushFunction(lua.taskDependsOn);
-        self.vm.setGlobal("taskDependsOn");
+        // mana.build / mana.run subtables
+        _ = self.vm.getGlobal("mana");
+        self.vm.newTable(); // mana.build
         self.vm.pushFunction(lua.newDockerRestTask);
-        self.vm.setGlobal("newDockerRestTask");
+        self.vm.setField(-2, "add_docker_rest_task");
         self.vm.pushFunction(lua.newDockerBuildkitTask);
-        self.vm.setGlobal("newDockerBuildkitTask");
+        self.vm.setField(-2, "add_docker_buildkit_task");
         self.vm.pushFunction(lua.newCustomTask);
-        self.vm.setGlobal("newCustomTask");
+        self.vm.setField(-2, "add_custom_task");
         self.vm.pushFunction(lua.newMutex);
-        self.vm.setGlobal("newMutex");
+        self.vm.setField(-2, "add_mutex");
+        self.vm.setField(-2, "build"); // mana.build = ...
+
+        self.vm.newTable(); // mana.run
+        // Run-only functions are wrong-context stubs during build
+        self.vm.pushFunction(lua.buildWrongContext);
+        self.vm.setField(-2, "call_docker_rest");
+        self.vm.pushFunction(lua.buildWrongContext);
+        self.vm.setField(-2, "call_docker_buildkit");
+        self.vm.setField(-2, "run"); // mana.run = ...
+        self.vm.pop(1); // pop mana
 
         // Relative stack positions used while building tables/metatables.
         // Negative indices are stable only for the duration of each
         // consecutive push/set pair below.
         const TOP_OF_STACK = -1;
         const ERRTABLE_NPOS = -2;
+        const TASKTABLE_NPOS = -2;
+        const MUTEXTABLE_NPOS = -2;
         const BUILDTABLE_NPOS = -2;
         const RUNTABLE_NPOS = -2;
         const BUILD_INSTANCE_NPOS = -2;
@@ -322,6 +411,32 @@ const Script = struct {
         self.vm.pushFunction(lua.err.__tostring);
         self.vm.setField(ERRTABLE_NPOS, "__tostring");
         self.vm.setGlobal("err");
+
+        // Task metatable: userdata returned by mana.build.add_*_task constructors.
+        // Methods live on the global table; __index routes field / method
+        // lookup (output, status, error_id, depends_on, runs_after).
+        self.vm.newTable();
+        self.vm.pushFunction(lua.task.__index);
+        self.vm.setField(TASKTABLE_NPOS, "__index");
+        self.vm.pushFunction(lua.task.__tostring);
+        self.vm.setField(TASKTABLE_NPOS, "__tostring");
+        self.vm.pushFunction(lua.task.dependsOn);
+        self.vm.setField(TASKTABLE_NPOS, "depends_on");
+        self.vm.pushFunction(lua.task.runsAfter);
+        self.vm.setField(TASKTABLE_NPOS, "runs_after");
+        self.vm.setGlobal("Task");
+
+        // Mutex metatable: userdata returned by mana.build.add_mutex.
+        self.vm.newTable();
+        self.vm.pushFunction(lua.mutex.__index);
+        self.vm.setField(MUTEXTABLE_NPOS, "__index");
+        self.vm.pushFunction(lua.mutex.__tostring);
+        self.vm.setField(MUTEXTABLE_NPOS, "__tostring");
+        self.vm.pushFunction(lua.mutex.lock);
+        self.vm.setField(MUTEXTABLE_NPOS, "lock");
+        self.vm.pushFunction(lua.mutex.unlock);
+        self.vm.setField(MUTEXTABLE_NPOS, "unlock");
+        self.vm.setGlobal("Mutex");
 
         // build / run tables become the __index of the instance tables that
         // user rule functions and custom tasks receive as their first argument.
@@ -341,84 +456,95 @@ const Script = struct {
 
         self.vm.doString(user_config_script) catch |err| {
             var msg: [:0]const u8 = "Unknown error";
-            var lua_err: ?*log.LuaError = null;
+            var lua_err: ?*report.LuaError = null;
             if (self.vm.getTop() > 0) {
                 if (self.vm.typeOf(TOP_OF_STACK) == .userdata) {
-                    lua_err = self.vm.toUserdata(log.LuaError, TOP_OF_STACK) catch null;
+                    lua_err = self.vm.toUserdata(report.LuaError, TOP_OF_STACK) catch null;
                 } else msg = self.vm.toString(TOP_OF_STACK) catch msg;
             }
             self.vm.pop(1);
             if (lua_err) |l| l.raise();
             switch (err) {
-                error.LuaSyntax, error.LuaRuntime => log.err(error.BuildContextLuaDoString, "Occured when running the build script", .{ .script = user_config_script, .msg = msg, .err = @errorName(err) }),
-                else => log.fatal(err, "Occured when running the build script", .{ .script = user_config_script, .msg = msg }),
+                error.LuaSyntax, error.LuaRuntime => report.err(error.BuildContextLuaDoString, "Occured when running the build script", .{ .script = user_config_script, .msg = msg, .err = @errorName(err) }),
+                else => report.fatal(err, "Occured when running the build script", .{ .script = user_config_script, .msg = msg }),
             }
         };
 
+        // Optional user report callback: a global `function report(rec)` in
+        // mana.lua.  No explicit registration API - presence of the function
+        // is enough.  Installed before the rule runs so build-time reports
+        // are also routed through it.
+        self.bindReportCallback();
+
         _ = self.vm.getGlobal("build");
         if (self.vm.getField(TOP_OF_STACK, rule) != .function) {
-            log.err(error.UnknownRule, "Can't find a lua function into the build context with this name", .{ .rule = rule });
+            report.err(error.UnknownRule, "Can't find a lua function into the build context with this name", .{ .rule = rule });
         }
         self.vm.remove(BUILDTABLE_NPOS);
         self.vm.pushValue(BUILD_INSTANCE_NPOS);
         self.vm.protectedCall(.{ .args = 1, .results = 0 }) catch {
             var msg: [:0]const u8 = "Unknown error";
-            var lua_err: ?*log.LuaError = null;
+            var lua_err: ?*report.LuaError = null;
             if (self.vm.getTop() > 0) {
                 if (self.vm.typeOf(TOP_OF_STACK) == .userdata) {
-                    lua_err = self.vm.toUserdata(log.LuaError, TOP_OF_STACK) catch null;
+                    lua_err = self.vm.toUserdata(report.LuaError, TOP_OF_STACK) catch null;
                 } else msg = self.vm.toString(TOP_OF_STACK) catch msg;
             }
             self.vm.pop(1);
             if (lua_err) |l| l.raise();
-            log.err(error.BuildContextLuaError, "Lua error inside user config", .{ .message = msg });
+            report.err(error.BuildContextLuaError, "Lua error inside user config", .{ .message = msg });
         };
         self.vm.pop(BUILD_INSTANCE_LEN);
     }
 
-    // Run context: swap the global API surface so that build-only functions
-    // become wrong-context stubs and the real Docker / mutex implementations
-    // become available, then hand control to the scheduler which executes
-    // the previously registered task graph.
-    pub fn run(self: @This()) void {
-        // Build-only functions -> wrong-context stubs
-        self.vm.pushFunction(lua.runWrongContext);
-        self.vm.setGlobal("taskDependsOn");
-        self.vm.pushFunction(lua.runWrongContext);
-        self.vm.setGlobal("newDockerRestTask");
-        self.vm.pushFunction(lua.runWrongContext);
-        self.vm.setGlobal("newDockerBuildkitTask");
-        self.vm.pushFunction(lua.runWrongContext);
-        self.vm.setGlobal("newCustomTask");
-        self.vm.pushFunction(lua.runWrongContext);
-        self.vm.setGlobal("newMutex");
+    // Run context: swap the mana.build / mana.run API surface so that
+    // build-only constructors become wrong-context stubs and the real Docker
+    // helpers become available, then hand control to the scheduler which
+    // executes the previously registered task graph and returns an aggregated
+    // exit code.
+    // Mutex lock/unlock are methods on Mutex userdata (always bound); they
+    // refuse to run unless `in_run` is set.  Task dependency methods refuse
+    // once `in_run` is set.
+    pub fn run(self: *@This()) report.ExitCode {
+        self.in_run = true;
 
-        // Run-only functions -> real implementations
+        // mana.build.* -> wrong-context stubs
+        _ = self.vm.getGlobal("mana");
+        _ = self.vm.getField(-1, "build");
+        self.vm.pushFunction(lua.runWrongContext);
+        self.vm.setField(-2, "add_docker_rest_task");
+        self.vm.pushFunction(lua.runWrongContext);
+        self.vm.setField(-2, "add_docker_buildkit_task");
+        self.vm.pushFunction(lua.runWrongContext);
+        self.vm.setField(-2, "add_custom_task");
+        self.vm.pushFunction(lua.runWrongContext);
+        self.vm.setField(-2, "add_mutex");
+        self.vm.pop(1); // pop mana.build
+
+        // mana.run.* -> real implementations
+        _ = self.vm.getField(-1, "run");
         self.vm.pushFunction(lua.dockerRest);
-        self.vm.setGlobal("dockerRest");
+        self.vm.setField(-2, "call_docker_rest");
         self.vm.pushFunction(lua.dockerBuildkit);
-        self.vm.setGlobal("dockerBuildkit");
-        self.vm.pushFunction(lua.lockMutex);
-        self.vm.setGlobal("lockMutex");
-        self.vm.pushFunction(lua.unlockMutex);
-        self.vm.setGlobal("unlockMutex");
+        self.vm.setField(-2, "call_docker_buildkit");
+        self.vm.pop(2); // pop mana.run and mana
 
         lua.ffi.setRunGlobals(self.vm, lua.runWrongContext);
 
-        scheduler.run();
+        return scheduler.run();
     }
 
     // Raised when a run-only global is called during the build context.
     pub fn buildWrongContext(self: *@This(), vm: *zlua.Lua) i32 {
         _ = .{ self, vm };
-        log.lua.err(vm, error.BuildContextWrongContext, "You can't run this function in the build context", .{});
+        report.lua.err(vm, error.BuildContextWrongContext, "You can't run this function in the build context", .{});
         return 0;
     }
 
     // Raised when a build-only global is called during the run context.
     pub fn runWrongContext(self: *@This(), vm: *zlua.Lua) i32 {
         _ = .{ self, vm };
-        log.lua.err(vm, error.RunContextWrongContext, "You can't run this function in the run context", .{});
+        report.lua.err(vm, error.RunContextWrongContext, "You can't run this function in the run context", .{});
         return 0;
     }
 
@@ -431,37 +557,45 @@ const Script = struct {
         const METHOD = 3;
         const PARAMETERS = 4;
         const gpa = vm.allocator();
-        if (vm.typeOf(API_VERSION) != .string) log.lua.err(vm, error.ClientDockerRestApiVersionExpectedString, "Docker API version argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(API_VERSION) });
-        if (vm.typeOf(ENDPOINT) != .string) log.lua.err(vm, error.ClientDockerRestEndpointExpectedString, "Docker endpoint argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(ENDPOINT) });
-        if (vm.typeOf(METHOD) != .string) log.lua.err(vm, error.ClientDockerRestHttpMethodExpectedString, "HTTP method argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(METHOD) });
-        const api_version = vm.toString(API_VERSION) catch |err| log.fatal(err, "Occured when reading Docker API version argument from main Lua VM stack", .{});
+        if (vm.typeOf(API_VERSION) != .string) report.lua.err(vm, error.ClientDockerRestApiVersionExpectedString, "Docker API version argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(API_VERSION) });
+        if (vm.typeOf(ENDPOINT) != .string) report.lua.err(vm, error.ClientDockerRestEndpointExpectedString, "Docker endpoint argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(ENDPOINT) });
+        if (vm.typeOf(METHOD) != .string) report.lua.err(vm, error.ClientDockerRestHttpMethodExpectedString, "HTTP method argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(METHOD) });
+        const api_version = vm.toString(API_VERSION) catch |err| report.fatal(err, "Occured when reading Docker API version argument from main Lua VM stack", .{});
         switch (validateDockerApiVersion(api_version)) {
             .ok => {},
-            .missing_v_prefix => log.lua.err(vm, error.ClientDockerRestUnknownDockerApiVersion, "Docker API version argument must start with 'v'", .{ .version = api_version }),
-            .invalid_semver => log.lua.err(vm, error.ClientDockerRestUnknownDockerApiVersion, "Docker API version argument is not a valid version", .{ .version = api_version }),
+            .missing_v_prefix => report.lua.err(vm, error.ClientDockerRestUnknownDockerApiVersion, "Docker API version argument must start with 'v'", .{ .version = api_version }),
+            .invalid_semver => report.lua.err(vm, error.ClientDockerRestUnknownDockerApiVersion, "Docker API version argument is not a valid version", .{ .version = api_version }),
         }
-        const endpoint = vm.toString(ENDPOINT) catch |err| log.fatal(err, "Occured when reading Docker endpoint argument from main Lua VM stack", .{});
-        const method = vm.toString(METHOD) catch |err| log.fatal(err, "Occured when reading HTTP method argument from main Lua VM stack", .{});
-        if (std.meta.stringToEnum(std.http.Method, method) == null) log.lua.err(vm, error.ClientDockerRestUnknownHttpMethod, "HTTP method argument is not a known HTTP method", .{ .method = method });
+        const endpoint = vm.toString(ENDPOINT) catch |err| report.fatal(err, "Occured when reading Docker endpoint argument from main Lua VM stack", .{});
+        const method = vm.toString(METHOD) catch |err| report.fatal(err, "Occured when reading HTTP method argument from main Lua VM stack", .{});
+        if (std.meta.stringToEnum(std.http.Method, method) == null) report.lua.err(vm, error.ClientDockerRestUnknownHttpMethod, "HTTP method argument is not a known HTTP method", .{ .method = method });
         var parameters = json.fromLua(vm, PARAMETERS) catch |err| switch (err) {
-            error.UnsupportedLuaType => log.lua.err(vm, error.ClientDockerRestParametersUnsupportedLuaType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{}),
-            error.UnsupportedLuaKeyType => log.lua.err(vm, error.ClientDockerRestParametersUnsupportedLuaKeyType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{}),
-            else => log.fatal(err, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{}),
+            error.UnsupportedLuaType => report.lua.err(vm, error.ClientDockerRestParametersUnsupportedLuaType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{}),
+            error.UnsupportedLuaKeyType => report.lua.err(vm, error.ClientDockerRestParametersUnsupportedLuaKeyType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{}),
+            else => report.fatal(err, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{}),
         };
         if (std.meta.activeTag(parameters) != .object) {
             json.free(gpa, &parameters);
-            log.lua.err(vm, error.ClientDockerRestParametersUnexpectedJsonKind, "Parameters argument must be an object json kind", .{ .json_kind = std.meta.activeTag(parameters), .src = .{} });
+            report.lua.err(vm, error.ClientDockerRestParametersUnexpectedJsonKind, "Parameters argument must be an object json kind", .{ .json_kind = std.meta.activeTag(parameters), .src = .{} });
         }
         var docker_rest_body: std.json.Value = .{ .object = .empty };
-        json.putOwned(gpa, &docker_rest_body, "version", &.{ .string = api_version }) catch |err| log.fatal(err, "Occured when putting version into the docker rest request body", .{});
-        json.putOwned(gpa, &docker_rest_body, "endpoint", &.{ .string = endpoint }) catch |err| log.fatal(err, "Occured when putting endpoint into the docker rest request body", .{});
-        json.putOwned(gpa, &docker_rest_body, "method", &.{ .string = method }) catch |err| log.fatal(err, "Occured when putting method into the docker rest request body", .{});
-        docker_rest_body.object.put(gpa, gpa.dupe(u8, "parameters") catch |err| log.fatal(err, "Occured when duping parameters key for the docker rest request body", .{}), parameters) catch |err| log.fatal(err, "Occured when putting parameters into the docker rest request body", .{});
+        json.putOwned(gpa, &docker_rest_body, "version", &.{ .string = api_version }) catch |err| report.fatal(err, "Occured when putting version into the docker rest request body", .{});
+        json.putOwned(gpa, &docker_rest_body, "endpoint", &.{ .string = endpoint }) catch |err| report.fatal(err, "Occured when putting endpoint into the docker rest request body", .{});
+        json.putOwned(gpa, &docker_rest_body, "method", &.{ .string = method }) catch |err| report.fatal(err, "Occured when putting method into the docker rest request body", .{});
+        docker_rest_body.object.put(gpa, gpa.dupe(u8, "parameters") catch |err| report.fatal(err, "Occured when duping parameters key for the docker rest request body", .{}), parameters) catch |err| report.fatal(err, "Occured when putting parameters into the docker rest request body", .{});
         var req_body: std.json.Value = .{ .object = .empty };
-        req_body.object.put(gpa, gpa.dupe(u8, "docker_rest") catch |err| log.fatal(err, "Occured when duping docker rest key for the request body", .{}), docker_rest_body) catch |err| log.fatal(err, "Occured when putting docker rest body into the docker rest request body", .{});
-        const output = scheduler.sendRequestValue(&req_body) catch |err| log.fatal(err, "Occured when trying to send a request", .{});
+        req_body.object.put(gpa, gpa.dupe(u8, "docker_rest") catch |err| report.fatal(err, "Occured when duping docker rest key for the request body", .{}), docker_rest_body) catch |err| report.fatal(err, "Occured when putting docker rest body into the docker rest request body", .{});
+        // Recoverable Docker/network errors become Lua errors so the enclosing
+        // custom task is marked failed without killing the process.  Allocator
+        // / cancellation failures remain process-fatal.
+        const output = scheduler.sendRequestValue(&req_body) catch |err| {
+            if (scheduler.isTaskScopedRequestError(err)) {
+                report.lua.err(vm, err, "Occured when trying to send a request", .{});
+            }
+            report.fatal(err, "Occured when trying to send a request", .{});
+        };
         defer json.free(gpa, @constCast(&output));
-        json.push(vm, &output) catch |err| log.fatal(err, "Occured when converting output from Json to Lua value", .{});
+        json.push(vm, &output) catch |err| report.fatal(err, "Occured when converting output from Json to Lua value", .{});
         json.free(gpa, &req_body);
 
         return 1;
@@ -476,221 +610,365 @@ const Script = struct {
         const TAG = 3;
         const PARAMETERS = 4;
         const gpa = vm.allocator();
-        if (vm.typeOf(API_VERSION) != .string) log.lua.err(vm, error.ClientDockerBuildkitApiVersionExpectedString, "Docker API version argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(API_VERSION) });
-        if (vm.typeOf(CONTEXT) != .string) log.lua.err(vm, error.ClientDockerBuildkitContextExpectedString, "Docker context argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(CONTEXT) });
-        if (vm.typeOf(TAG) != .string) log.lua.err(vm, error.ClientDockerBuildkitTagExpectedString, "Tag argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(TAG) });
-        const api_version = vm.toString(API_VERSION) catch |err| log.fatal(err, "Occured when reading Docker API version argument from main Lua VM stack", .{});
+        if (vm.typeOf(API_VERSION) != .string) report.lua.err(vm, error.ClientDockerBuildkitApiVersionExpectedString, "Docker API version argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(API_VERSION) });
+        if (vm.typeOf(CONTEXT) != .string) report.lua.err(vm, error.ClientDockerBuildkitContextExpectedString, "Docker context argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(CONTEXT) });
+        if (vm.typeOf(TAG) != .string) report.lua.err(vm, error.ClientDockerBuildkitTagExpectedString, "Tag argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(TAG) });
+        const api_version = vm.toString(API_VERSION) catch |err| report.fatal(err, "Occured when reading Docker API version argument from main Lua VM stack", .{});
         switch (validateDockerApiVersion(api_version)) {
             .ok => {},
-            .missing_v_prefix => log.lua.err(vm, error.ClientDockerBuildkitUnknownDockerApiVersion, "Docker API version argument must start with 'v'", .{ .version = api_version }),
-            .invalid_semver => log.lua.err(vm, error.ClientDockerBuildkitUnknownDockerApiVersion, "Docker API version argument is not a valid version", .{ .version = api_version }),
+            .missing_v_prefix => report.lua.err(vm, error.ClientDockerBuildkitUnknownDockerApiVersion, "Docker API version argument must start with 'v'", .{ .version = api_version }),
+            .invalid_semver => report.lua.err(vm, error.ClientDockerBuildkitUnknownDockerApiVersion, "Docker API version argument is not a valid version", .{ .version = api_version }),
         }
-        const context = vm.toString(CONTEXT) catch |err| log.fatal(err, "Occured when reading Docker context argument from main Lua VM stack", .{});
-        const tag = vm.toString(TAG) catch |err| log.fatal(err, "Occured when reading tag argument from main Lua VM stack", .{});
+        const context = vm.toString(CONTEXT) catch |err| report.fatal(err, "Occured when reading Docker context argument from main Lua VM stack", .{});
+        const tag = vm.toString(TAG) catch |err| report.fatal(err, "Occured when reading tag argument from main Lua VM stack", .{});
         var parameters = json.fromLua(vm, PARAMETERS) catch |err| switch (err) {
-            error.UnsupportedLuaType => log.lua.err(vm, error.ClientDockerBuildkitParametersUnsupportedLuaType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{}),
-            error.UnsupportedLuaKeyType => log.lua.err(vm, error.ClientDockerBuildkitParametersUnsupportedLuaKeyType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{}),
-            else => log.fatal(err, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{}),
+            error.UnsupportedLuaType => report.lua.err(vm, error.ClientDockerBuildkitParametersUnsupportedLuaType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{}),
+            error.UnsupportedLuaKeyType => report.lua.err(vm, error.ClientDockerBuildkitParametersUnsupportedLuaKeyType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{}),
+            else => report.fatal(err, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{}),
         };
         if (std.meta.activeTag(parameters) != .object) {
             json.free(gpa, &parameters);
-            log.lua.err(vm, error.ClientDockerBuildkitParametersUnexpectedJsonKind, "Parameters argument must be an object json kind", .{ .json_kind = std.meta.activeTag(parameters), .src = .{} });
+            report.lua.err(vm, error.ClientDockerBuildkitParametersUnexpectedJsonKind, "Parameters argument must be an object json kind", .{ .json_kind = std.meta.activeTag(parameters), .src = .{} });
         }
         var docker_buildkit_body: std.json.Value = .{ .object = .empty };
-        json.putOwned(gpa, &docker_buildkit_body, "version", &.{ .string = api_version }) catch |err| log.fatal(err, "Occured when putting version into the docker build request body", .{});
-        json.putOwned(gpa, &docker_buildkit_body, "ctx", &.{ .string = context }) catch |err| log.fatal(err, "Occured when putting context into the docker build request body", .{});
-        json.putOwned(gpa, &docker_buildkit_body, "t", &.{ .string = tag }) catch |err| log.fatal(err, "Occured when putting tag into the docker build request body", .{});
-        docker_buildkit_body.object.put(gpa, gpa.dupe(u8, "parameters") catch |err| log.fatal(err, "Occured when duping parameters key for the docker build request body", .{}), parameters) catch |err| log.fatal(err, "Occured when putting parameters into the docker build request body", .{});
+        json.putOwned(gpa, &docker_buildkit_body, "version", &.{ .string = api_version }) catch |err| report.fatal(err, "Occured when putting version into the docker build request body", .{});
+        json.putOwned(gpa, &docker_buildkit_body, "ctx", &.{ .string = context }) catch |err| report.fatal(err, "Occured when putting context into the docker build request body", .{});
+        json.putOwned(gpa, &docker_buildkit_body, "t", &.{ .string = tag }) catch |err| report.fatal(err, "Occured when putting tag into the docker build request body", .{});
+        docker_buildkit_body.object.put(gpa, gpa.dupe(u8, "parameters") catch |err| report.fatal(err, "Occured when duping parameters key for the docker build request body", .{}), parameters) catch |err| report.fatal(err, "Occured when putting parameters into the docker build request body", .{});
         var req_body: std.json.Value = .{ .object = .empty };
-        req_body.object.put(gpa, gpa.dupe(u8, "docker_buildkit") catch |err| log.fatal(err, "Occured when duping docker_buildkit key for the request body", .{}), docker_buildkit_body) catch |err| log.fatal(err, "Occured when putting docker build body into the docker build request body", .{});
-        const output = scheduler.sendRequestValue(&req_body) catch |err| log.fatal(err, "Occured when trying to send a request", .{});
+        req_body.object.put(gpa, gpa.dupe(u8, "docker_buildkit") catch |err| report.fatal(err, "Occured when duping docker_buildkit key for the request body", .{}), docker_buildkit_body) catch |err| report.fatal(err, "Occured when putting docker build body into the docker build request body", .{});
+        const output = scheduler.sendRequestValue(&req_body) catch |err| {
+            if (scheduler.isTaskScopedRequestError(err)) {
+                report.lua.err(vm, err, "Occured when trying to send a request", .{});
+            }
+            report.fatal(err, "Occured when trying to send a request", .{});
+        };
         defer json.free(gpa, @constCast(&output));
-        json.push(vm, &output) catch |err| log.fatal(err, "Occured when converting output from Json to Lua value", .{});
+        json.push(vm, &output) catch |err| report.fatal(err, "Occured when converting output from Json to Lua value", .{});
         json.free(gpa, &req_body);
         return 1;
     }
 
-    // Build-context only: declare that the task named by CHILD_ID must
-    // finish before the task named by PARENT_ID may run.
-    pub fn taskDependsOn(self: *@This(), vm: *zlua.Lua) i32 {
+    // --- Task / Mutex userdata helpers ---------------------------------
+
+    fn isTaskUserdata(vm: *zlua.Lua, index: i32) bool {
+        vm.getMetatable(index) catch return false;
+        _ = vm.getGlobal("Task");
+        const ok = vm.typeOf(-1) == .table and vm.equalRaw(-1, -2);
+        vm.pop(2);
+        return ok;
+    }
+
+    fn isMutexUserdata(vm: *zlua.Lua, index: i32) bool {
+        vm.getMetatable(index) catch return false;
+        _ = vm.getGlobal("Mutex");
+        const ok = vm.typeOf(-1) == .table and vm.equalRaw(-1, -2);
+        vm.pop(2);
+        return ok;
+    }
+
+    fn requireTaskHandle(self: *@This(), vm: *zlua.Lua, index: i32, comptime err_id: anyerror, comptime msg: []const u8) *TaskHandle {
         _ = self;
-        const CHILD_ID = 1;
-        const PARENT_ID = 2;
-        if (vm.typeOf(CHILD_ID) != .string) log.lua.err(vm, error.TaskDependsOnChildIdExpectedString, "Child argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(CHILD_ID) });
-        const child_id = vm.toString(CHILD_ID) catch |err| log.fatal(err, "Occured when reading child argument from main Lua VM stack", .{});
-        if (vm.typeOf(PARENT_ID) != .string) log.lua.err(vm, error.TaskDependsOnParentIdExpectedString, "Parent argument should be a string from main Lua VM stack", .{ .id = child_id, .lua_type = vm.typeOf(PARENT_ID) });
-        const parent_id = vm.toString(PARENT_ID) catch |err| log.fatal(err, "Occured when reading parent argument from main Lua VM stack", .{ .id = child_id });
-        scheduler.taskDependsOn(child_id, parent_id) catch |err| switch (err) {
-            error.UndefinedChildTaskId => log.lua.err(vm, err, "Undefined child task id", .{ .task = child_id }),
-            error.UndefinedParentTaskId => log.lua.err(vm, err, "Undefined parent task id", .{ .task = parent_id }),
+        if (!isTaskUserdata(vm, index)) report.lua.err(vm, err_id, msg, .{ .lua_type = vm.typeOf(index) });
+        return vm.toUserdata(TaskHandle, index) catch |err| report.fatal(err, "Occured when reading Task userdata", .{});
+    }
+
+    fn requireMutexHandle(self: *@This(), vm: *zlua.Lua, index: i32, comptime err_id: anyerror, comptime msg: []const u8) *MutexHandle {
+        _ = self;
+        if (!isMutexUserdata(vm, index)) report.lua.err(vm, err_id, msg, .{ .lua_type = vm.typeOf(index) });
+        return vm.toUserdata(MutexHandle, index) catch |err| report.fatal(err, "Occured when reading Mutex userdata", .{});
+    }
+
+    // Mint a unique task id (unsigned integer sequence, starting at 1).
+    // Zero is reserved for the synthetic init root in the scheduler.
+    fn nextTaskId(self: *@This()) u32 {
+        self.next_task_seq += 1;
+        return self.next_task_seq;
+    }
+
+    // Push a Task userdata bound to the scheduler node registered under `id`.
+    fn pushTask(self: *@This(), vm: *zlua.Lua, id: u32) void {
+        _ = self;
+        const node = scheduler.getTask(id) orelse report.fatal(error.UndefinedTaskId, "Task node missing after registration", .{});
+        const ud = vm.newUserdata(TaskHandle, 0);
+        ud.* = .{ .node = node };
+        _ = vm.getGlobal("Task");
+        vm.setMetatable(-2);
+    }
+
+    fn pushMutex(self: *@This(), vm: *zlua.Lua, index: u32) void {
+        _ = self;
+        const ud = vm.newUserdata(MutexHandle, 0);
+        ud.* = .{ .index = index };
+        _ = vm.getGlobal("Mutex");
+        vm.setMetatable(-2);
+    }
+
+    // Task.__index: exposes `.output` / `.status` / `.error_id` and methods on
+    // the Task global table (`depends_on`, `runs_after`).
+    pub fn taskIndex(self: *@This(), vm: *zlua.Lua) i32 {
+        _ = self;
+        const SELF = 1;
+        const KEY = 2;
+        if (!isTaskUserdata(vm, SELF)) {
+            vm.pushNil();
+            return 1;
+        }
+        if (vm.typeOf(KEY) == .string) {
+            const key = vm.toString(KEY) catch {
+                vm.pushNil();
+                return 1;
+            };
+            const handle = vm.toUserdata(TaskHandle, SELF) catch {
+                vm.pushNil();
+                return 1;
+            };
+            const node = handle.node;
+            if (std.mem.eql(u8, key, "output")) {
+                if (node.getOutputRef()) |output_ref| {
+                    json.pushRef(vm, output_ref);
+                } else {
+                    const null_val: std.json.Value = .null;
+                    json.push(vm, &null_val) catch |err| report.fatal(err, "Occured when pushing JSON_NULL for a missing task output", .{});
+                }
+                return 1;
+            }
+            if (std.mem.eql(u8, key, "status")) {
+                const st = node.status.load(.acquire);
+                _ = vm.pushString(@tagName(st));
+                return 1;
+            }
+            if (std.mem.eql(u8, key, "error_id")) {
+                const st = node.status.load(.acquire);
+                if (st == .failed) {
+                    if (node.fail_error) |eid| {
+                        _ = vm.pushString(eid);
+                        return 1;
+                    }
+                } else if (st == .skipped) {
+                    _ = vm.pushString("DependencyFailedOrSkipped");
+                    return 1;
+                }
+                vm.pushNil();
+                return 1;
+            }
+            if (std.mem.eql(u8, key, "id")) {
+                // Prefer .output / .status for script logic.
+                _ = vm.pushInteger(@intCast(node.id));
+                return 1;
+            }
+        }
+        // Fall through to the Task global table for methods (depends_on, ...).
+        _ = vm.getGlobal("Task");
+        vm.pushValue(KEY);
+        _ = vm.getTable(-2);
+        vm.remove(-2); // drop Task table, leave method or nil
+        return 1;
+    }
+
+    pub fn taskToString(self: *@This(), vm: *zlua.Lua) i32 {
+        _ = self;
+        // Do not expose internal task ids in tostring/debug output.
+        _ = vm.pushString("Task");
+        return 1;
+    }
+
+    // Task:depends_on(parent) - build-context only.
+    pub fn taskDependsOnMethod(self: *@This(), vm: *zlua.Lua) i32 {
+        if (self.in_run) report.lua.err(vm, error.RunContextWrongContext, "You can't run this function in the run context", .{});
+        const SELF = 1;
+        const PARENT = 2;
+        const child = self.requireTaskHandle(vm, SELF, error.TaskDependsOnChildExpectedTask, "Receiver should be a Task object");
+        const parent = self.requireTaskHandle(vm, PARENT, error.TaskDependsOnParentExpectedTask, "Parent argument should be a Task object");
+        scheduler.taskDependsOn(child.node.id, parent.node.id) catch |err| switch (err) {
+            error.UndefinedChildTaskId => report.lua.err(vm, err, "Undefined child task id", .{}),
+            error.UndefinedParentTaskId => report.lua.err(vm, err, "Undefined parent task id", .{}),
         };
         return 0;
     }
 
-    // Build-context only: register a Docker REST request task.
-    pub fn newDockerRestTask(self: *@This(), vm: *zlua.Lua) i32 {
+    // Task:runs_after(parent) - build-context only.
+    pub fn taskRunsAfterMethod(self: *@This(), vm: *zlua.Lua) i32 {
+        if (self.in_run) report.lua.err(vm, error.RunContextWrongContext, "You can't run this function in the run context", .{});
+        const SELF = 1;
+        const PARENT = 2;
+        const child = self.requireTaskHandle(vm, SELF, error.TaskRunsAfterChildExpectedTask, "Receiver should be a Task object");
+        const parent = self.requireTaskHandle(vm, PARENT, error.TaskRunsAfterParentExpectedTask, "Parent argument should be a Task object");
+        scheduler.taskRunsAfter(child.node.id, parent.node.id) catch |err| switch (err) {
+            error.UndefinedChildTaskId => report.lua.err(vm, err, "Undefined child task id", .{}),
+            error.UndefinedParentTaskId => report.lua.err(vm, err, "Undefined parent task id", .{}),
+        };
+        return 0;
+    }
+
+    // Mutex.__index: routes method lookup to the Mutex global table.
+    pub fn mutexIndex(self: *@This(), vm: *zlua.Lua) i32 {
         _ = self;
-        const TASK_ID = 1;
-        const API_VERSION = 2;
-        const ENDPOINT = 3;
-        const METHOD = 4;
-        const PARAMETERS = 5;
+        const KEY = 2;
+        _ = vm.getGlobal("Mutex");
+        vm.pushValue(KEY);
+        _ = vm.getTable(-2);
+        vm.remove(-2);
+        return 1;
+    }
+
+    pub fn mutexToString(self: *@This(), vm: *zlua.Lua) i32 {
+        _ = self;
+        const SELF = 1;
+        if (!isMutexUserdata(vm, SELF)) {
+            _ = vm.pushString("Mutex");
+            return 1;
+        }
+        const handle = vm.toUserdata(MutexHandle, SELF) catch {
+            _ = vm.pushString("Mutex");
+            return 1;
+        };
+        var buf: [32]u8 = undefined;
+        const s = std.fmt.bufPrint(&buf, "Mutex({d})", .{handle.index}) catch "Mutex";
+        _ = vm.pushString(s);
+        return 1;
+    }
+
+    // Mutex:lock() - run-context only.
+    pub fn mutexLockMethod(self: *@This(), vm: *zlua.Lua) i32 {
+        if (!self.in_run) report.lua.err(vm, error.BuildContextWrongContext, "You can't run this function in the build context", .{});
+        const SELF = 1;
+        const handle = self.requireMutexHandle(vm, SELF, error.LockMutexExpectedMutex, "Receiver should be a Mutex object");
+        if (handle.index >= self.mutex_slots.items.len) report.lua.err(vm, error.LockMutexMutexIdUnknown, "Unknown mutex", .{ .index = handle.index });
+        self.mutex_slots.items[handle.index].lock(self.io) catch |err| report.fatal(err, "Occured when trying to lock a mutex", .{ .index = handle.index });
+        return 0;
+    }
+
+    // Mutex:unlock() - run-context only.
+    pub fn mutexUnlockMethod(self: *@This(), vm: *zlua.Lua) i32 {
+        if (!self.in_run) report.lua.err(vm, error.BuildContextWrongContext, "You can't run this function in the build context", .{});
+        const SELF = 1;
+        const handle = self.requireMutexHandle(vm, SELF, error.UnlockMutexExpectedMutex, "Receiver should be a Mutex object");
+        if (handle.index >= self.mutex_slots.items.len) report.lua.err(vm, error.UnlockMutexMutexIdUnknown, "Unknown mutex", .{ .index = handle.index });
+        self.mutex_slots.items[handle.index].unlock(self.io);
+        return 0;
+    }
+
+    // Build-context only: register a Docker REST request task; returns Task.
+    pub fn newDockerRestTask(self: *@This(), vm: *zlua.Lua) i32 {
+        const API_VERSION = 1;
+        const ENDPOINT = 2;
+        const METHOD = 3;
+        const PARAMETERS = 4;
         const gpa = vm.allocator();
-        if (vm.typeOf(TASK_ID) != .string) log.lua.err(vm, error.NewDockerRestTaskTaskIdExpectedString, "Task id argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(TASK_ID) });
-        const task_id = vm.toString(TASK_ID) catch |err| log.fatal(err, "Occured when reading task id argument from main Lua VM stack", .{});
-        if (vm.typeOf(API_VERSION) != .string) log.lua.err(vm, error.NewDockerRestTaskApiVersionExpectedString, "Docker API version argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(API_VERSION) });
-        if (vm.typeOf(ENDPOINT) != .string) log.lua.err(vm, error.NewDockerRestTaskEndpointExpectedString, "Docker endpoint argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(ENDPOINT) });
-        if (vm.typeOf(METHOD) != .string) log.lua.err(vm, error.NewDockerRestTaskHttpMethodExpectedString, "HTTP method argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(METHOD) });
-        const api_version = vm.toString(API_VERSION) catch |err| log.fatal(err, "Occured when reading Docker API version argument from main Lua VM stack", .{ .task = task_id });
+        const task_id = self.nextTaskId();
+        if (vm.typeOf(API_VERSION) != .string) report.lua.err(vm, error.NewDockerRestTaskApiVersionExpectedString, "Docker API version argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(API_VERSION) });
+        if (vm.typeOf(ENDPOINT) != .string) report.lua.err(vm, error.NewDockerRestTaskEndpointExpectedString, "Docker endpoint argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(ENDPOINT) });
+        if (vm.typeOf(METHOD) != .string) report.lua.err(vm, error.NewDockerRestTaskHttpMethodExpectedString, "HTTP method argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(METHOD) });
+        const api_version = vm.toString(API_VERSION) catch |err| report.fatal(err, "Occured when reading Docker API version argument from main Lua VM stack", .{});
         switch (validateDockerApiVersion(api_version)) {
             .ok => {},
-            .missing_v_prefix => log.lua.err(vm, error.NewDockerRestTaskUnknownDockerApiVersion, "Docker API version argument must start with 'v'", .{ .task = task_id, .version = api_version }),
-            .invalid_semver => log.lua.err(vm, error.NewDockerRestTaskUnknownDockerApiVersion, "Docker API version argument is not a valid version", .{ .task = task_id, .version = api_version }),
+            .missing_v_prefix => report.lua.err(vm, error.NewDockerRestTaskUnknownDockerApiVersion, "Docker API version argument must start with 'v'", .{ .version = api_version }),
+            .invalid_semver => report.lua.err(vm, error.NewDockerRestTaskUnknownDockerApiVersion, "Docker API version argument is not a valid version", .{ .version = api_version }),
         }
-        const endpoint = vm.toString(ENDPOINT) catch |err| log.fatal(err, "Occured when reading Docker endpoint argument from main Lua VM stack", .{ .task = task_id });
-        const method = vm.toString(METHOD) catch |err| log.fatal(err, "Occured when reading HTTP method argument from main Lua VM stack", .{ .task = task_id });
-        if (std.meta.stringToEnum(std.http.Method, method) == null) log.lua.err(vm, error.NewDockerRestTaskUnknownHttpMethod, "HTTP method argument is not a known HTTP method", .{ .task = task_id, .method = method });
+        const endpoint = vm.toString(ENDPOINT) catch |err| report.fatal(err, "Occured when reading Docker endpoint argument from main Lua VM stack", .{});
+        const method = vm.toString(METHOD) catch |err| report.fatal(err, "Occured when reading HTTP method argument from main Lua VM stack", .{});
+        if (std.meta.stringToEnum(std.http.Method, method) == null) report.lua.err(vm, error.NewDockerRestTaskUnknownHttpMethod, "HTTP method argument is not a known HTTP method", .{ .method = method });
         var parameters = json.fromLua(vm, PARAMETERS) catch |err| switch (err) {
-            error.UnsupportedLuaType => log.lua.err(vm, error.NewDockerRestTaskParametersUnsupportedLuaType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{ .task = task_id }),
-            error.UnsupportedLuaKeyType => log.lua.err(vm, error.NewDockerRestTaskParametersUnsupportedLuaKeyType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{ .task = task_id }),
-            else => log.fatal(err, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{ .task = task_id }),
+            error.UnsupportedLuaType => report.lua.err(vm, error.NewDockerRestTaskParametersUnsupportedLuaType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{}),
+            error.UnsupportedLuaKeyType => report.lua.err(vm, error.NewDockerRestTaskParametersUnsupportedLuaKeyType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{}),
+            else => report.fatal(err, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{}),
         };
         if (std.meta.activeTag(parameters) != .object) {
             json.free(gpa, &parameters);
-            log.lua.err(vm, error.NewDockerRestTaskParametersUnexpectedJsonKind, "Parameters argument must be an object json kind", .{ .json_kind = std.meta.activeTag(parameters), .task = task_id });
+            report.lua.err(vm, error.NewDockerRestTaskParametersUnexpectedJsonKind, "Parameters argument must be an object json kind", .{ .json_kind = std.meta.activeTag(parameters) });
         }
         var docker_rest_body: std.json.Value = .{ .object = .empty };
-        json.putOwned(gpa, &docker_rest_body, "version", &.{ .string = api_version }) catch |err| log.fatal(err, "Occured when putting version into the docker rest request body", .{ .task = task_id });
-        json.putOwned(gpa, &docker_rest_body, "endpoint", &.{ .string = endpoint }) catch |err| log.fatal(err, "Occured when putting endpoint into the docker rest request body", .{ .task = task_id });
-        json.putOwned(gpa, &docker_rest_body, "method", &.{ .string = method }) catch |err| log.fatal(err, "Occured when putting method into the docker rest request body", .{ .task = task_id });
-        docker_rest_body.object.put(gpa, gpa.dupe(u8, "parameters") catch |err| log.fatal(err, "Occured when duping parameters key for the docker rest request body", .{ .task = task_id }), parameters) catch |err| log.fatal(err, "Occured when putting parameters into the docker rest request body", .{ .task = task_id });
+        json.putOwned(gpa, &docker_rest_body, "version", &.{ .string = api_version }) catch |err| report.fatal(err, "Occured when putting version into the docker rest request body", .{});
+        json.putOwned(gpa, &docker_rest_body, "endpoint", &.{ .string = endpoint }) catch |err| report.fatal(err, "Occured when putting endpoint into the docker rest request body", .{});
+        json.putOwned(gpa, &docker_rest_body, "method", &.{ .string = method }) catch |err| report.fatal(err, "Occured when putting method into the docker rest request body", .{});
+        docker_rest_body.object.put(gpa, gpa.dupe(u8, "parameters") catch |err| report.fatal(err, "Occured when duping parameters key for the docker rest request body", .{}), parameters) catch |err| report.fatal(err, "Occured when putting parameters into the docker rest request body", .{});
         var req_body: std.json.Value = .{ .object = .empty };
-        req_body.object.put(gpa, gpa.dupe(u8, "docker_rest") catch |err| log.fatal(err, "Occured when duping docker_rest key for the request body", .{ .task = task_id }), docker_rest_body) catch |err| log.fatal(err, "Occured when putting docker rest body into the docker rest request body", .{ .task = task_id });
-        // Transfer ownership into a refcounted document; the task holds the retain.
-        // On DuplicatedTaskId, addTask already deinits the task (which releases
-        // input_ref) - do not release again here.
-        const input_ref = json.Ref.init(gpa, req_body) catch |err| log.fatal(err, "Occured when wrapping docker rest request body in a refcounted document", .{ .task = task_id });
+        req_body.object.put(gpa, gpa.dupe(u8, "docker_rest") catch |err| report.fatal(err, "Occured when duping docker_rest key for the request body", .{}), docker_rest_body) catch |err| report.fatal(err, "Occured when putting docker rest body into the docker rest request body", .{});
+        const input_ref = json.Ref.init(gpa, req_body) catch |err| report.fatal(err, "Occured when wrapping docker rest request body in a refcounted document", .{});
         scheduler.newRequestTask(task_id, input_ref) catch |err| switch (err) {
-            error.DuplicatedTaskId => log.lua.err(vm, err, "Duplicated task id", .{ .task = task_id }),
+            error.DuplicatedTaskId => report.lua.err(vm, err, "Duplicated task id", .{}),
         };
-        return 0;
+        // task_id is a plain unsigned integer key shared with the scheduler.
+        self.pushTask(vm, task_id);
+        return 1;
     }
 
-    // Build-context only: register a Docker BuildKit build task.
+    // Build-context only: register a Docker BuildKit build task; returns Task.
     pub fn newDockerBuildkitTask(self: *@This(), vm: *zlua.Lua) i32 {
-        _ = self;
-        const TASK_ID = 1;
-        const API_VERSION = 2;
-        const CONTEXT = 3;
-        const TAG = 4;
-        const PARAMETERS = 5;
+        const API_VERSION = 1;
+        const CONTEXT = 2;
+        const TAG = 3;
+        const PARAMETERS = 4;
         const gpa = vm.allocator();
-        if (vm.typeOf(TASK_ID) != .string) log.lua.err(vm, error.NewDockerBuildkitTaskTaskIdExpectedString, "Task id argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(TASK_ID) });
-        const task_id = vm.toString(TASK_ID) catch |err| log.fatal(err, "Occured when reading task id argument from main Lua VM stack", .{});
-        if (vm.typeOf(API_VERSION) != .string) log.lua.err(vm, error.NewDockerBuildkitTaskApiVersionExpectedString, "Docker API version argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(API_VERSION) });
-        if (vm.typeOf(CONTEXT) != .string) log.lua.err(vm, error.NewDockerBuildkitTaskContextExpectedString, "Context argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(CONTEXT) });
-        if (vm.typeOf(TAG) != .string) log.lua.err(vm, error.NewDockerBuildkitTaskTagExpectedString, "Tag argument should be a string from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(TAG) });
-        const api_version = vm.toString(API_VERSION) catch |err| log.fatal(err, "Occured when reading Docker API version argument from main Lua VM stack", .{ .task = task_id });
+        const task_id = self.nextTaskId();
+        if (vm.typeOf(API_VERSION) != .string) report.lua.err(vm, error.NewDockerBuildkitTaskApiVersionExpectedString, "Docker API version argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(API_VERSION) });
+        if (vm.typeOf(CONTEXT) != .string) report.lua.err(vm, error.NewDockerBuildkitTaskContextExpectedString, "Context argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(CONTEXT) });
+        if (vm.typeOf(TAG) != .string) report.lua.err(vm, error.NewDockerBuildkitTaskTagExpectedString, "Tag argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(TAG) });
+        const api_version = vm.toString(API_VERSION) catch |err| report.fatal(err, "Occured when reading Docker API version argument from main Lua VM stack", .{});
         switch (validateDockerApiVersion(api_version)) {
             .ok => {},
-            .missing_v_prefix => log.lua.err(vm, error.NewDockerBuildkitTaskUnknownDockerApiVersion, "Docker API version argument must start with 'v'", .{ .task = task_id, .version = api_version }),
-            .invalid_semver => log.lua.err(vm, error.NewDockerBuildkitTaskUnknownDockerApiVersion, "Docker API version argument is not a valid version", .{ .task = task_id, .version = api_version }),
+            .missing_v_prefix => report.lua.err(vm, error.NewDockerBuildkitTaskUnknownDockerApiVersion, "Docker API version argument must start with 'v'", .{ .version = api_version }),
+            .invalid_semver => report.lua.err(vm, error.NewDockerBuildkitTaskUnknownDockerApiVersion, "Docker API version argument is not a valid version", .{ .version = api_version }),
         }
-        const ctx = vm.toString(CONTEXT) catch |err| log.fatal(err, "Occured when reading context argument from main Lua VM stack", .{ .task = task_id });
-        const t = vm.toString(TAG) catch |err| log.fatal(err, "Occured when reading tag argument from main Lua VM stack", .{ .task = task_id });
+        const context = vm.toString(CONTEXT) catch |err| report.fatal(err, "Occured when reading context argument from main Lua VM stack", .{});
+        const tag = vm.toString(TAG) catch |err| report.fatal(err, "Occured when reading tag argument from main Lua VM stack", .{});
         var parameters = json.fromLua(vm, PARAMETERS) catch |err| switch (err) {
-            error.UnsupportedLuaType => log.lua.err(vm, error.NewDockerBuildkitTaskParametersUnsupportedLuaType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{ .task = task_id }),
-            error.UnsupportedLuaKeyType => log.lua.err(vm, error.NewDockerBuildkitTaskParametersUnsupportedLuaKeyType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{ .task = task_id }),
-            else => log.fatal(err, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{ .task = task_id }),
+            error.UnsupportedLuaType => report.lua.err(vm, error.NewDockerBuildkitTaskParametersUnsupportedLuaType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{}),
+            error.UnsupportedLuaKeyType => report.lua.err(vm, error.NewDockerBuildkitTaskParametersUnsupportedLuaKeyType, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{}),
+            else => report.fatal(err, "Occured when reading and converting to Json the parameters argument from main Lua VM stack", .{}),
         };
         if (std.meta.activeTag(parameters) != .object) {
             json.free(gpa, &parameters);
-            log.lua.err(vm, error.NewDockerBuildkitTaskParametersUnexpectedJsonKind, "Parameters argument must be an object json kind", .{ .json_kind = std.meta.activeTag(parameters), .task = task_id });
+            report.lua.err(vm, error.NewDockerBuildkitTaskParametersUnexpectedJsonKind, "Parameters argument must be an object json kind", .{ .json_kind = std.meta.activeTag(parameters) });
         }
         var docker_buildkit_body: std.json.Value = .{ .object = .empty };
-        json.putOwned(gpa, &docker_buildkit_body, "version", &.{ .string = api_version }) catch |err| log.fatal(err, "Occured when putting version into the docker build request body", .{ .task = task_id });
-        json.putOwned(gpa, &docker_buildkit_body, "ctx", &.{ .string = ctx }) catch |err| log.fatal(err, "Occured when putting context into the docker build request body", .{ .task = task_id });
-        json.putOwned(gpa, &docker_buildkit_body, "t", &.{ .string = t }) catch |err| log.fatal(err, "Occured when putting tag into the docker build request body", .{ .task = task_id });
-        docker_buildkit_body.object.put(gpa, gpa.dupe(u8, "parameters") catch |err| log.fatal(err, "Occured when duping parameters key for the docker build request body", .{ .task = task_id }), parameters) catch |err| log.fatal(err, "Occured when putting parameters into the docker build request body", .{ .task = task_id });
+        json.putOwned(gpa, &docker_buildkit_body, "version", &.{ .string = api_version }) catch |err| report.fatal(err, "Occured when putting version into the docker build request body", .{});
+        json.putOwned(gpa, &docker_buildkit_body, "ctx", &.{ .string = context }) catch |err| report.fatal(err, "Occured when putting context into the docker build request body", .{});
+        json.putOwned(gpa, &docker_buildkit_body, "t", &.{ .string = tag }) catch |err| report.fatal(err, "Occured when putting tag into the docker build request body", .{});
+        docker_buildkit_body.object.put(gpa, gpa.dupe(u8, "parameters") catch |err| report.fatal(err, "Occured when duping parameters key for the docker build request body", .{}), parameters) catch |err| report.fatal(err, "Occured when putting parameters into the docker build request body", .{});
         var req_body: std.json.Value = .{ .object = .empty };
-        req_body.object.put(gpa, gpa.dupe(u8, "docker_buildkit") catch |err| log.fatal(err, "Occured when duping docker_buildkit key for the request body", .{ .task = task_id }), docker_buildkit_body) catch |err| log.fatal(err, "Occured when putting docker buildkit body into the docker buildkit request body", .{ .task = task_id });
-        // Transfer ownership into a refcounted document; the task holds the retain.
-        // On DuplicatedTaskId, addTask already deinits the task (which releases
-        // input_ref) - do not release again here.
-        const input_ref = json.Ref.init(gpa, req_body) catch |err| log.fatal(err, "Occured when wrapping docker buildkit request body in a refcounted document", .{ .task = task_id });
+        req_body.object.put(gpa, gpa.dupe(u8, "docker_buildkit") catch |err| report.fatal(err, "Occured when duping docker_buildkit key for the request body", .{}), docker_buildkit_body) catch |err| report.fatal(err, "Occured when putting docker build body into the docker build request body", .{});
+        const input_ref = json.Ref.init(gpa, req_body) catch |err| report.fatal(err, "Occured when wrapping docker buildkit request body in a refcounted document", .{});
         scheduler.newRequestTask(task_id, input_ref) catch |err| switch (err) {
-            error.DuplicatedTaskId => log.lua.err(vm, err, "Duplicated task id", .{ .task = task_id }),
+            error.DuplicatedTaskId => report.lua.err(vm, err, "Duplicated task id", .{}),
         };
-        return 0;
+        self.pushTask(vm, task_id);
+        return 1;
     }
 
-    // Build-context only: register a custom Lua task.
-    // The function and optional build-data are stored as registry references
-    // so they remain reachable when the task later runs on a pooled coroutine.
+    // Build-context only: register a custom Lua task; returns Task.
     pub fn newCustomTask(self: *@This(), vm: *zlua.Lua) i32 {
-        const TASK_ID = 1;
-        const LUA_FUNCTION = 2;
-        const BUILD_DATA = 3;
-        if (vm.typeOf(TASK_ID) != .string) log.lua.err(vm, error.NewCustomTaskTaskIdExpectedString, "Task id argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(TASK_ID) });
-        const task_id = vm.toString(TASK_ID) catch |err| log.fatal(err, "Occured when reading task id argument from main Lua VM stack", .{});
-        if (vm.typeOf(LUA_FUNCTION) != .function) log.lua.err(vm, error.NewCustomTaskFunctionExpectedFunction, "Second argument should be a function from main Lua VM stack", .{ .task = task_id, .lua_type = vm.typeOf(LUA_FUNCTION) });
+        const LUA_FUNCTION = 1;
+        const BUILD_DATA = 2;
+        const task_id = self.nextTaskId();
+        if (vm.typeOf(LUA_FUNCTION) != .function) report.lua.err(vm, error.NewCustomTaskFunctionExpectedFunction, "First argument should be a function from main Lua VM stack", .{ .lua_type = vm.typeOf(LUA_FUNCTION) });
 
         vm.pushValue(LUA_FUNCTION);
         const func_ref = vm.ref(zlua.registry_index);
-        self.refs.append(self.gpa, func_ref) catch |err| log.fatal(err, "Occured when appending Lua ref into array list", .{ .task = task_id });
+        self.refs.append(self.gpa, func_ref) catch |err| report.fatal(err, "Occured when appending Lua ref into array list", .{});
 
         var build_data_ref: i32 = zlua.ref_nil;
         if (vm.getTop() >= BUILD_DATA and vm.typeOf(BUILD_DATA) != .nil) {
             vm.pushValue(BUILD_DATA);
             build_data_ref = vm.ref(zlua.registry_index);
-            self.refs.append(self.gpa, build_data_ref) catch |err| log.fatal(err, "Occured when appending Lua ref into array list", .{ .task = task_id });
+            self.refs.append(self.gpa, build_data_ref) catch |err| report.fatal(err, "Occured when appending Lua ref into array list", .{});
         }
 
         scheduler.newCustomTask(task_id, func_ref, build_data_ref) catch |err| switch (err) {
-            error.DuplicatedTaskId => log.lua.err(vm, error.DuplicatedTaskId, "Duplicated task id", .{ .task = task_id }),
+            error.DuplicatedTaskId => report.lua.err(vm, error.DuplicatedTaskId, "Duplicated task id", .{}),
         };
-        return 0;
+        self.pushTask(vm, task_id);
+        return 1;
     }
 
-    // Build-context only: create a named mutex that custom tasks can later
-    // lock/unlock in the run context to serialise access to shared Lua globals.
+    // Build-context only: create a mutex; returns Mutex.
     // Assigns a stable dense index; the Mutex lives in `mutex_slots`.
     pub fn newMutex(self: *@This(), vm: *zlua.Lua) i32 {
-        const MUTEX_ID = 1;
-        if (vm.typeOf(MUTEX_ID) != .string) log.lua.err(vm, error.NewMutexMutexIdExpectedString, "Mutex id argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(MUTEX_ID) });
-        const mutex_id = vm.toString(MUTEX_ID) catch |err| log.fatal(err, "Occured when reading mutex id argument from main Lua VM stack", .{});
-        if (self.mutex_names.contains(mutex_id)) log.lua.err(vm, error.NewMutexMutexIdAlreadyExists, "This mutex ID already exists", .{ .mutex = mutex_id });
-        const duped = self.gpa.dupe(u8, mutex_id) catch |err| log.fatal(err, "Occured when duping the mutex id", .{ .mutex = mutex_id });
         const index: u32 = @intCast(self.mutex_slots.items.len);
-        self.mutex_slots.append(self.gpa, .init) catch |err| log.fatal(err, "Occured when allocating mutex slot", .{ .mutex = mutex_id });
-        self.mutex_names.put(duped, index) catch |err| {
-            // Roll back the slot so names and slots stay in sync.
-            _ = self.mutex_slots.pop();
-            self.gpa.free(duped);
-            log.fatal(err, "Occured when adding the mutex", .{ .mutex = mutex_id });
-        };
-        return 0;
-    }
-
-    // Run-context only: acquire a previously created named mutex.
-    // Lookup is name -> dense index, then lock the packed slot.
-    pub fn lockMutex(self: *@This(), vm: *zlua.Lua) i32 {
-        const MUTEX_ID = 1;
-        if (vm.typeOf(MUTEX_ID) != .string) log.lua.err(vm, error.LockMutexMutexIdExpectedString, "Mutex id argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(MUTEX_ID) });
-        const mutex_id = vm.toString(MUTEX_ID) catch |err| log.fatal(err, "Occured when reading mutex id argument from main Lua VM stack", .{});
-        const index = self.mutex_names.get(mutex_id) orelse log.lua.err(vm, error.LockMutexMutexIdUnknown, "Unknown mutex id", .{ .mutex = mutex_id });
-        self.mutex_slots.items[index].lock(self.io) catch |err| log.fatal(err, "Occured when trying to lock a mutex", .{ .mutex = mutex_id });
-        return 0;
-    }
-
-    // Run-context only: release a previously acquired named mutex.
-    pub fn unlockMutex(self: *@This(), vm: *zlua.Lua) i32 {
-        const MUTEX_ID = 1;
-        if (vm.typeOf(MUTEX_ID) != .string) log.lua.err(vm, error.UnlockMutexMutexIdExpectedString, "Mutex id argument should be a string from main Lua VM stack", .{ .lua_type = vm.typeOf(MUTEX_ID) });
-        const mutex_id = vm.toString(MUTEX_ID) catch |err| log.fatal(err, "Occured when reading mutex id argument from main Lua VM stack", .{});
-        const index = self.mutex_names.get(mutex_id) orelse log.lua.err(vm, error.UnlockMutexMutexIdUnknown, "Unknown mutex id", .{ .mutex = mutex_id });
-        self.mutex_slots.items[index].unlock(self.io);
-        return 0;
+        self.mutex_slots.append(self.gpa, .init) catch |err| report.fatal(err, "Occured when allocating mutex slot", .{ .index = index });
+        self.pushMutex(vm, index);
+        return 1;
     }
 
     pub fn errEq(self: @This(), vm: *zlua.Lua) i32 {
@@ -703,7 +981,7 @@ const Script = struct {
             const ok = vm.typeOf(-1) == .table and vm.equalRaw(-1, -2);
             vm.pop(2);
             if (ok) {
-                const l_err = vm.toUserdata(log.LuaError, l) catch break :blk "";
+                const l_err = vm.toUserdata(report.LuaError, l) catch break :blk "";
                 break :blk @errorName(l_err.id);
             } else break :blk vm.toString(l) catch break :blk "";
         };
@@ -713,7 +991,7 @@ const Script = struct {
             const ok = vm.typeOf(-1) == .table and vm.equalRaw(-1, -2);
             vm.pop(2);
             if (ok) {
-                const r_err = vm.toUserdata(log.LuaError, r) catch break :blk "";
+                const r_err = vm.toUserdata(report.LuaError, r) catch break :blk "";
                 break :blk @errorName(r_err.id);
             } else break :blk vm.toString(r) catch break :blk "";
         };
@@ -724,7 +1002,7 @@ const Script = struct {
 
     pub fn errGc(self: @This(), vm: *zlua.Lua) i32 {
         _ = self;
-        const u = vm.toUserdata(log.LuaError, 1) catch return 0;
+        const u = vm.toUserdata(report.LuaError, 1) catch return 0;
         u.destroy_fn(u.*);
         u.debug_info = null;
         u.details = null;
@@ -741,8 +1019,8 @@ const Script = struct {
             vm.pop(2);
             break :blk ok;
         };
-        if (!is_err) log.lua.err(vm, error.FfiErrorIdErrorExpectedError, "Error argument should be an Error object from main Lua VM stack", .{ .lua_type = vm.typeOf(ERROR) });
-        const err = vm.toUserdata(log.LuaError, ERROR) catch |e| log.fatal(e, "Occured when getting LuaError userdata", .{});
+        if (!is_err) report.lua.err(vm, error.FfiErrorIdErrorExpectedError, "Error argument should be an Error object from main Lua VM stack", .{ .lua_type = vm.typeOf(ERROR) });
+        const err = vm.toUserdata(report.LuaError, ERROR) catch |e| report.fatal(e, "Occured when getting LuaError userdata", .{});
         _ = vm.pushString(@errorName(err.id));
         return 1;
     }

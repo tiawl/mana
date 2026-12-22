@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const build = @import("build");
-const log = @import("log");
+const report = @import("report");
 
 fn enumConcatenatedBackingInt(comptime T: type) []const u8 {
     std.debug.assert(std.meta.activeTag(@typeInfo(T)) == .@"enum");
@@ -106,17 +106,17 @@ const ArgIterator = struct {
         defer if (allocated) self.gpa.free(arg);
         if (self.deque.len > 0) {
             arg = self.gpa.dupeSentinel(u8, self.deque.front().?, 0) catch |err| switch (err) {
-                error.OutOfMemory => log.fatal(err, "Occured when duping contracted short option without paramater", .{ .arg = arg }),
+                error.OutOfMemory => report.fatal(err, "Occured when duping contracted short option without paramater", .{ .arg = arg }),
             };
             allocated = true;
             self.popFront();
         }
 
         self.append("{s}", .{arg[0..2]}) catch |err| switch (err) {
-            error.OutOfMemory => log.fatal(err, "Occured when splitting contracted short option without paramater and appending the first part", .{ .arg = arg }),
+            error.OutOfMemory => report.fatal(err, "Occured when splitting contracted short option without paramater and appending the first part", .{ .arg = arg }),
         };
         self.append("-{s}", .{arg[2..]}) catch |err| switch (err) {
-            error.OutOfMemory => log.fatal(err, "Out of memory when splitting contracted short option without paramater and appending the second part", .{ .arg = arg }),
+            error.OutOfMemory => report.fatal(err, "Out of memory when splitting contracted short option without paramater and appending the second part", .{ .arg = arg }),
         };
     }
 
@@ -130,17 +130,17 @@ const ArgIterator = struct {
         defer if (allocated) self.gpa.free(arg);
         if (self.deque.len > 0) {
             arg = self.gpa.dupeSentinel(u8, self.deque.front().?, 0) catch |err| switch (err) {
-                error.OutOfMemory => log.fatal(err, "Occured when duping contracted short option with 1 paramater", .{ .arg = arg }),
+                error.OutOfMemory => report.fatal(err, "Occured when duping contracted short option with 1 paramater", .{ .arg = arg }),
             };
             allocated = true;
             self.popFront();
         }
 
         self.append("{s}", .{arg[0..2]}) catch |err| switch (err) {
-            error.OutOfMemory => log.fatal(err, "Occured when splitting contracted short option with 1 paramater and appending the first part", .{ .arg = arg }),
+            error.OutOfMemory => report.fatal(err, "Occured when splitting contracted short option with 1 paramater and appending the first part", .{ .arg = arg }),
         };
         self.append("{s}", .{arg[2..]}) catch |err| switch (err) {
-            error.OutOfMemory => log.fatal(err, "Occured when splitting contracted short option without paramater and appending the second part", .{ .arg = arg }),
+            error.OutOfMemory => report.fatal(err, "Occured when splitting contracted short option without paramater and appending the second part", .{ .arg = arg }),
         };
     }
 
@@ -155,17 +155,17 @@ const ArgIterator = struct {
         defer if (allocated) self.gpa.free(arg);
         if (self.deque.len > 0) {
             arg = self.gpa.dupeSentinel(u8, self.deque.front().?, 0) catch |err| switch (err) {
-                error.OutOfMemory => log.fatal(err, "Occured when duping equal long option with 1 paramater", .{ .arg = arg }),
+                error.OutOfMemory => report.fatal(err, "Occured when duping equal long option with 1 paramater", .{ .arg = arg }),
             };
             allocated = true;
             self.popFront();
         }
 
         self.append("{s}", .{arg[0..equal_index.?]}) catch |err| switch (err) {
-            error.OutOfMemory => log.fatal(err, "Occured when splitting equal long option with 1 paramater and appending the first part", .{ .arg = arg }),
+            error.OutOfMemory => report.fatal(err, "Occured when splitting equal long option with 1 paramater and appending the first part", .{ .arg = arg }),
         };
         if (arg[equal_index.? + 1 ..].len > 0) self.append("{s}", .{arg[equal_index.? + 1 ..]}) catch |err| switch (err) {
-            error.OutOfMemory => log.fatal(err, "Occured when splitting equal long option with 1 paramater and appending the second part", .{ .arg = arg }),
+            error.OutOfMemory => report.fatal(err, "Occured when splitting equal long option with 1 paramater and appending the second part", .{ .arg = arg }),
         };
     }
 
@@ -193,7 +193,7 @@ const ArgIterator = struct {
 };
 
 pub const OptionsParser = struct {
-    arena: std.mem.Allocator,
+    arena: std.heap.ArenaAllocator,
     gpa: std.mem.Allocator,
     help: bool,
     version: bool,
@@ -201,9 +201,9 @@ pub const OptionsParser = struct {
     rule_caught: bool,
     args: std.ArrayList([]const u8),
 
-    pub fn init(arena_instance: *std.heap.ArenaAllocator, gpa: std.mem.Allocator) @This() {
+    pub fn init(gpa: std.mem.Allocator) @This() {
         return .{
-            .arena = arena_instance.allocator(),
+            .arena = .init(std.heap.page_allocator),
             .gpa = gpa,
             .help = false,
             .version = false,
@@ -217,6 +217,7 @@ pub const OptionsParser = struct {
         if (self.rule.len > 0) self.gpa.free(self.rule);
         for (0..self.args.items.len) |i| self.gpa.free(self.args.items[i]);
         self.args.deinit(self.gpa);
+        self.arena.deinit();
     }
 
     fn needHelp(self: *@This()) void {
@@ -228,8 +229,8 @@ pub const OptionsParser = struct {
     }
 
     pub fn parse(self: *@This(), init_args: *const std.process.Args) void {
-        const args = init_args.toSlice(self.arena) catch |err| switch (err) {
-            error.OutOfMemory, error.Unexpected => log.fatal(err, "Occured when allocating a slice for arguments", .{}),
+        const args = init_args.toSlice(self.arena.allocator()) catch |err| switch (err) {
+            error.OutOfMemory, error.Unexpected => report.fatal(err, "Occured when allocating a slice for arguments", .{}),
         };
 
         var it = ArgIterator.init(self.gpa, args);
@@ -252,11 +253,11 @@ pub const OptionsParser = struct {
             if (self.help or self.version) continue;
 
             if (!self.rule_caught) {
-                self.rule = self.gpa.dupeSentinel(u8, arg, 0) catch |err| log.fatal(err, "Occured when duping rule name", .{ .arg = arg });
+                self.rule = self.gpa.dupeSentinel(u8, arg, 0) catch |err| report.fatal(err, "Occured when duping rule name", .{ .arg = arg });
                 self.rule_caught = true;
                 continue;
             }
-            self.args.append(self.gpa, self.gpa.dupe(u8, arg) catch |err| log.fatal(err, "Occured when duping rule argument", .{ .arg = arg })) catch |err| log.fatal(err, "Occured when appending rule argument", .{ .arg = arg, .args_len = self.args.items.len });
+            self.args.append(self.gpa, self.gpa.dupe(u8, arg) catch |err| report.fatal(err, "Occured when duping rule argument", .{ .arg = arg })) catch |err| report.fatal(err, "Occured when appending rule argument", .{ .arg = arg, .args_len = self.args.items.len });
         }
     }
 

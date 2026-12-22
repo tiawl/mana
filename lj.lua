@@ -11,16 +11,18 @@
       local p = ffi.new("int[10]")
       ...
 
-  The original mana `ffi` table is preserved as `ffi._mana` (and also
-  kept under the global name if you need the raw API).
+  The original mana `mana.ffi` table is preserved as `ffi._mana` (and is
+  also available as the global `mana.ffi` if you need the raw API).
 
   Design notes:
   * Namespaces: mana requires an explicit namespace string for cdef/ctype/load.
     This layer maintains a default namespace ("__lj") and routes most calls
     through it.  You can still call the underlying mana functions via
     ffi._mana if you need multiple namespaces.
-  * Caching of ctype objects is performed for the common string forms of
-    ffi.new / ffi.typeof / ffi.cast to avoid repeated parsing.
+  * CType interning is handled by mana itself (namespace defs map after the
+    first successful resolve).  This layer does not keep a parallel string
+    cache for parsed ctypes; repeated ffi.new / ffi.typeof / ffi.cast string
+    forms rely on mana's cache.
 
   -----------------------------------------------------------------------------
   Limitations
@@ -212,10 +214,12 @@
       debug libraries) than LuaJIT's specialised cdata.
 
   * Exact errno preservation across internal VM activity
-    - mana preserves errno across its own FFI allocations, foreign calls
-      (post-call cleanup), and callback entry/exit.  It cannot protect
-      against clobbers performed by the stock Lua VM itself.  That gap is
-      inherent to not being a Lua fork.
+    - mana snapshots errno after every managed foreign call and re-publishes
+      it across its own host allocations / post-call cleanup / callback
+      entry-exit.  Prefer mana.ffi.errno() (or lj.errno) for observation.
+    - The Lua VM frealloc path is intentionally *not* wrapped (too hot);
+      pure Lua activity between mana calls can still overwrite libc errno.
+      That gap is inherent to not being a Lua fork.
 
   * Transparent reference-type semantics (C++-style int &)
     - permanently out of scope: Aro does not parse C++. LuaJIT supports them;
@@ -280,16 +284,16 @@
       namespace use requires dropping to ffi._mana.
 ]]
 
-local mana = ffi                       -- capture the original mana FFI
-assert(mana and mana.ctype and mana.cdata, "mana FFI not found")
+local mana = mana and mana.ffi  -- capture the original mana FFI
+assert(mana and mana.ctype and mana.cdata, "mana FFI not found (expected mana.ffi)")
 
 local lj = {}
 lj._mana = mana
 
 -- Preserve mana's userdata metatable anchors on the compatibility table.
 -- mana identifies CType / CData / CNamespace / Index userdata by comparing
--- their metatable to global `ffi.CType` etc. (see userdataMetatableIs in
--- ffi.zig).  When run_under_lj (or a user) replaces the global `ffi` with
+-- their metatable to mana.ffi.CType etc. (see userdataMetatableIs in
+-- ffi.zig).  When run_under_lj (or a user) replaces a local `ffi` binding with
 -- this lj table, those lookups must still resolve to the original mana
 -- metatables or every mana.static_type_info / is_ctype / is_cdata / call path fails
 -- with FfiTypeinfoBadArg on otherwise valid CType userdata.
@@ -305,8 +309,6 @@ lj.arch = mana.arch
 
 local DEFAULT_NS = "__lj"
 
--- ctype cache:  string -> CType
-local ctype_cache = {}
 
 -- POSIX ffi.C support state
 --
@@ -459,8 +461,10 @@ local function ctype_is_vls(ctype)
 end
 
 -- Resolve a ct argument (string / ctype / cdata) to a mana CType.
--- Strings are looked up (and cached) in the default namespace.
--- LuaJIT VLA/VLS sugar "[?]" is normalized to mana "[]".
+-- Strings are looked up in the default namespace via mana.ctype, which
+-- interns successful resolves in the namespace defs map (so repeated string
+-- forms do not re-run the C frontend).  LuaJIT VLA/VLS sugar "[?]" is
+-- normalized to mana "[]".
 local function resolve_ctype(ct)
   -- Thin ctor proxy from lj.typeof(string)
   if type(ct) == "table" and ct._ctype then
@@ -470,11 +474,6 @@ local function resolve_ctype(ct)
     local key = normalize_vla_syntax(ct)
     -- LuaJIT spells C99 _Bool as "bool".  Prefer our typedef; if the
     -- host rejected it, rewrite bare "bool" tokens to "_Bool".
-    local cached = ctype_cache[key]
-    if cached then
-      if key ~= ct then ctype_cache[ct] = cached end
-      return cached
-    end
     local ok, t = pcall(mana.ctype, DEFAULT_NS, key)
     if not ok or t == nil then
       local alt = key
@@ -490,8 +489,6 @@ local function resolve_ctype(ct)
     if not ok or t == nil then
       error("unknown type: " .. tostring(ct), 2)
     end
-    ctype_cache[key] = t
-    if key ~= ct then ctype_cache[ct] = t end
     return t
   elseif is_ctype(ct) then
     return ct
@@ -1952,7 +1949,15 @@ function lj.fill(dst, len, c)
 end
 
 function lj.errno(newerr)
-  -- Portable-ish implementation via libc
+  -- Prefer mana's snapshot-backed errno so values survive mana host
+  -- allocations without wrapping the Lua frealloc path.
+  if mana.errno then
+    if newerr ~= nil then
+      return mana.errno(newerr)
+    end
+    return mana.errno()
+  end
+  -- Fallback when running against an older mana without ffi.errno.
   local errno_loc = lj.C.__errno_location or lj.C.__error or lj.C._errno
   if not errno_loc then
     error("ffi.errno: cannot locate errno", 2)
