@@ -1,6 +1,7 @@
 const std = @import("std");
 const zlua = @import("zlua");
 const json = @import("json");
+const pkg = @import("pkg");
 
 fn jsonEql(a: std.json.Value, b: std.json.Value) bool {
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
@@ -91,9 +92,13 @@ fn testEmptyCollections(vm: *zlua.Lua, gpa: std.mem.Allocator) !void {
         try std.testing.expect(got.object.count() == 0);
     }
 
-    // JSON_EMPTY_OBJECT global
+    // mana.json.EMPTY_OBJECT global
     {
-        _ = vm.getGlobal("JSON_EMPTY_OBJECT");
+        _ = vm.getGlobal(pkg.name);
+        _ = vm.getField(-1, "json");
+        vm.remove(-2);
+        _ = vm.getField(-1, "EMPTY_OBJECT");
+        vm.remove(-2);
         var got = try json.fromLua(vm, -1);
         defer json.free(gpa, &got);
         vm.pop(1);
@@ -101,9 +106,13 @@ fn testEmptyCollections(vm: *zlua.Lua, gpa: std.mem.Allocator) !void {
         try std.testing.expect(got.object.count() == 0);
     }
 
-    // JSON_NULL global
+    // mana.json.NULL global
     {
-        _ = vm.getGlobal("JSON_NULL");
+        _ = vm.getGlobal(pkg.name);
+        _ = vm.getField(-1, "json");
+        vm.remove(-2);
+        _ = vm.getField(-1, "NULL");
+        vm.remove(-2);
         var got = try json.fromLua(vm, -1);
         defer json.free(gpa, &got);
         vm.pop(1);

@@ -16,9 +16,9 @@ expected = {
           booleanTrue = true,
           emptyArray = {
           },
-          emptyObject = JSON_EMPTY_OBJECT,
+          emptyObject = mana.json.EMPTY_OBJECT,
           emptyString = "",
-          explicitNull = JSON_NULL,
+          explicitNull = mana.json.NULL,
           largeInteger = 9007199254740991,
           negativeInteger = -9007199254740991,
           negativeZero = 0,
@@ -41,7 +41,7 @@ expected = {
             path = "user.profile.preferences.notifications.push.deviceIds"
           },
           {
-            expected = JSON_NULL,
+            expected = mana.json.NULL,
             path = "user.profile.preferences.layout.panels[1].width"
           }
         },
@@ -54,12 +54,12 @@ expected = {
                 "Z",
                 "zoe",
                 "",
-                JSON_NULL
+                mana.json.NULL
               },
               displayName = "Zoë 李",
               preferences = {
                 layout = {
-                  density = JSON_NULL,
+                  density = mana.json.NULL,
                   panels = {
                     {
                       name = "activity",
@@ -69,7 +69,7 @@ expected = {
                     {
                       name = "details",
                       visible = false,
-                      width = JSON_NULL
+                      width = mana.json.NULL
                     }
                   },
                   theme = "system"
@@ -131,7 +131,7 @@ third line",
         },
         id = "case-004",
         input = {
-          JSON_NULL,
+          mana.json.NULL,
           true,
           false,
           0,
@@ -141,11 +141,11 @@ third line",
           "text",
           {
           },
-          JSON_EMPTY_OBJECT,
+          mana.json.EMPTY_OBJECT,
           {
             nested = {
               {
-                value = JSON_NULL
+                value = mana.json.NULL
               },
               {
                 value = {
@@ -173,15 +173,15 @@ third line",
         input = {
           error = {
             code = "E_TEST",
-            details = JSON_NULL,
+            details = mana.json.NULL,
             message = ""
           },
           presentAndEmpty = "",
           presentAndEmptyArray = {
           },
-          presentAndEmptyObject = JSON_EMPTY_OBJECT,
+          presentAndEmptyObject = mana.json.EMPTY_OBJECT,
           presentAndFalse = false,
-          presentAndNull = JSON_NULL,
+          presentAndNull = mana.json.NULL,
           presentAndZero = 0,
           retryCount = 0,
           status = "unknown"
@@ -209,7 +209,7 @@ third line",
             {
               key = "alpha",
               revision = 2,
-              value = JSON_NULL
+              value = mana.json.NULL
             },
             {
               key = "",
@@ -264,7 +264,7 @@ third line",
 local function isEmptyJsonObject(t)
     return type(t) == "table"
         and next(t) == nil
-        and getmetatable(t) == getmetatable(JSON_EMPTY_OBJECT)
+        and getmetatable(t) == getmetatable(mana.json.EMPTY_OBJECT)
 end
 
 -- Source - https://stackoverflow.com/a/32660766

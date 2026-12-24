@@ -1,6 +1,6 @@
 # mana Documentation
 
-A Docker Engine scheduler written for Teal (and Lua) wizards.
+A Docker Engine scheduler written for Lua wizards.
 
 This document is the user-facing reference for mana. It explains how to write configurations, how the dual-context (build / run) model works, how tasks are scheduled, how logging behaves, and how the embedded FFI differs from the familiar LuaJIT FFI.
 
@@ -10,7 +10,7 @@ mana is still in active development (0.1.0 alpha). Expect breaking changes. API 
 
 ## 1. Introduction
 
-mana lets you describe Docker-related work (and arbitrary side work) as a directed acyclic graph of tasks written in Lua or Teal. The tool evaluates your script in two distinct phases:
+mana lets you describe Docker-related work (and arbitrary side work) as a directed acyclic graph of tasks written in Lua. The tool evaluates your script in two distinct phases:
 
 - **Build context** - declare tasks, their dependencies, mutexes and any static data.
 - **Run context** - the declared tasks execute concurrently; each runs in its own thread and its own Lua state.
@@ -31,7 +31,7 @@ A minimal configuration that talks to the Docker Engine and prints a greeting:
 
 ```lua
 function build:hello()
-    local get_docker_version = mana.build.add_docker_rest_task("v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
+    local get_docker_version = mana.build.add_docker_rest_task("v1.56", "/version", "GET", mana.json.EMPTY_OBJECT)
     local hello = mana.build.add_custom_task(function(self, build_data)
         io.stderr:write(get_docker_version.output[1].Platform.Name .. "\n")
         io.stderr:write("Hello world !\n")
@@ -56,12 +56,13 @@ mana [options] rule [rule-arguments]
 
 Current options (see also `mana -h`):
 
-| Flag            | Meaning                  |
-|-----------------|--------------------------|
-| `-h`, `--help`  | Print help and exit     |
+| Flag | Meaning |
+|------|---------|
+| `-h`, `--help` | Print help and exit |
 | `-V`, `--version` | Print version and exit |
+| `-f`, `--file PATH` | Use `PATH` as the configuration file |
 
-There is currently **no** flag to select a different configuration file or to change the log level. The configuration file is always read from the current working directory and must be named `mana.lua` (Teal support is planned but not yet wired into the loader).
+There is currently **no** flag to change the log level. Without `-f`, the configuration file is read from the current working directory and must be named `mana.lua`.
 
 Rule arguments (anything after the rule name) are pushed into the global `arg` table available in the build context.
 
@@ -69,25 +70,19 @@ Rule arguments (anything after the rule name) are pushed into the global `arg` t
 
 ## 3. Configuration
 
-mana accepts two configuration languages:
-
-- **Lua** - maximum flexibility, concise, dynamic.
-- **Teal** - static typing, better readability for larger or shared code bases (support is planned; currently the loader expects a Lua file).
-
-If you prioritise writing speed and experimentation, choose Lua. If you prioritise long-term readability and catch errors early, choose Teal once the loader supports it.
+mana accepts Lua 5.5.
 
 The entry point is a set of functions named `build:<rule>`. The rule given on the command line selects which `build:` function is executed first. From that function you declare the whole task graph.
 
 Globals installed for every script:
 
 - `arg` - table of rule arguments passed on the command line.
-- `JSON_NULL` - sentinel representing a JSON null (distinct from Lua `nil`).
-- `JSON_EMPTY_OBJECT` - empty table tagged so that it is serialised as a JSON object `{}` rather than an array `[]`.
 - `mana` - root table for the public API:
-  - `mana.build.*` - build-context only constructors (`add_docker_rest_task`, `add_docker_buildkit_task`, `add_custom_task`, `add_mutex`)
-  - `mana.run.*` - run-context only helpers (`call_docker_rest`, `call_docker_buildkit`)
+  - `mana.build.*` - build-context only constructors (`add_docker_rest_task`, `add_docker_rest_raw_task`, `add_docker_rest_hijack_task`, `add_docker_buildkit_task`, `add_custom_task`, `add_mutex`)
+  - `mana.run.*` - run-context only helpers (`call_docker_rest`, `call_docker_rest_raw`, `call_docker_rest_hijack`, `call_docker_buildkit`)
   - `mana.ffi.*` - the explicit FFI surface (available in both contexts)
-- `Task` / `Mutex` - metatables for the userdata returned by the `mana.build.add_*` constructors
+  - `mana.json.NULL` - sentinel representing a JSON null (distinct from Lua `nil`).
+  - `mana.json.EMPTY_OBJECT` - empty table tagged so that it is serialised as a JSON object `{}` rather than an array `[]`.
 - `build` / `run` - tables used as the `__index` of the instance objects passed as the first argument to `build:` / `run:` functions
 
 ---
@@ -169,15 +164,17 @@ If `mana.lua` defines a global `function report(rec) ... end`, every structured 
 
 | Field | Meaning |
 |-------|---------|
-| `level` | `"error"`, `"warning"`, `"fatal"`, `"debug"`, or `"exit"` |
-| `id` | error id string (e.g. `TaskGraphSummary`) |
+| `level` | `"error"`, `"warning"`, `"fatal"`, `"debug"`, `"note"`, `"info"`, `"verbose"`, or `"exit"` |
+| `id` | error id string (e.g. `TaskGraphSummary`); empty for non-error levels |
 | `message` | human-readable message |
-| `details` | stringified detail table (includes `failed_tasks` / `failed_error_ids` / `skipped_tasks` on the final summary) |
+| `details` | **Lua table** (or JSON null). |
 | `exit_code` | present only on the final `"exit"` record |
+
+When no `report` callback is installed, or when it returns `0`, mana prints the usual ZON record from the original Zig value (default logging is unchanged). The JSON conversion runs **only** when a callback is present.
 
 Integer return codes from `report`:
 
-- `0` / `nil` - default: mana prints the record; termination policy unchanged
+- `0` / `nil` - default: mana prints the ZON record; termination policy unchanged
 - `1` - handled: skip mana's printer; termination policy unchanged
 - `2` - claim_exit: skip printer **and** mana's process exit for this event (callback must call `os.exit` if the process should die)
 
@@ -206,7 +203,7 @@ function run:my_task(build_data)
 ```lua
 dep.status     -- "ok" | "failed" | "skipped"
 dep.error_id   -- present when status is "failed" or "skipped"
-dep.output     -- JSON result, or JSON_NULL when failed/skipped/no output
+dep.output     -- JSON result, or mana.json.NULL when failed/skipped/no output
 ```
 
 **Return values.** Return a table from a custom task if later tasks need to consume its results. Docker REST tasks automatically publish the decoded JSON response on the task as `.output`. The response is wrapped in a one-element array for uniformity, so you normally read `task.output[1]` (capture the `Task` in a closure or pass it via `build_data`). Soft dependencies can inspect `task.status` (`"ok"` / `"failed"` / `"skipped"`) and `task.error_id`.
@@ -262,7 +259,7 @@ mana speaks the Docker Engine HTTP API directly. The helper `mana.build.add_dock
 Typical pattern:
 
 ```lua
-local get_docker_version = mana.build.add_docker_rest_task("v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
+local get_docker_version = mana.build.add_docker_rest_task("v1.56", "/version", "GET", mana.json.EMPTY_OBJECT)
 local my_follow_up = mana.build.add_custom_task(run.follow_up, nil)
 my_follow_up:depends_on(get_docker_version)
 ```
@@ -273,17 +270,83 @@ API version strings must be of the form `vMAJOR.MINOR` (e.g. `v1.56`).
 
 All Docker interaction is asynchronous with respect to other tasks; a long-running container operation does not block unrelated work.
 
-BuildKit builds are declared the same way. The `context` argument is a path to a build context directory; `tag` is the image name to produce; `body` is a JSON object of extra parameters (use `JSON_EMPTY_OBJECT` when none are needed):
+BuildKit builds are declared the same way. The `context` argument is a path to a build context directory; `tag` is the image name to produce; `body` is a JSON object of extra parameters (use `mana.json.EMPTY_OBJECT` when none are needed):
 
 ```lua
-local build_base = mana.build.add_docker_buildkit_task("v1.56", "./dockerfiles/base", "base:latest", JSON_EMPTY_OBJECT)
+local build_base = mana.build.add_docker_buildkit_task("v1.56", "./dockerfiles/base", "base:latest", mana.json.EMPTY_OBJECT)
 ```
 
-Inside a custom task you can also issue Docker calls directly with the run-context helpers `mana.run.call_docker_rest` and `mana.run.call_docker_buildkit`. These perform the request immediately and return the decoded response (they do not declare a named task in the DAG):
+While a BuildKit task runs, mana reports **structured progress** through the
+internal [report API](#5-logging) (level `note`, and `warning` for build
+warnings).
+
+Each progress record's `details` is a **Lua table** (when a `report` callback
+is installed) with a `kind` field:
+
+| `kind` | Fields | Meaning |
+|--------|--------|---------|
+| `vertex` | `step`, `name`, `digest`, `phase` (`"start"` \| `"done"`), `cached`, `duration_ms?` | A BuildKit vertex started or finished |
+| `status` | `step`, `id`, `name?`, `vertex?`, `phase`, `duration_ms?` | Sub-status under a vertex (e.g. writing image) |
+| `log` | `step`, `vertex?`, `stream`, `data` | `RUN` / vertex log chunk |
+| `warning` | `vertex?`, `short` | Build warning (level `warning`) |
+| `image_id` | `id`, `step` | Final image id (`sha256:...`) |
+
+Step numbers are stable per vertex digest (logs and statuses under the same vertex reuse the same step). Durations are derived from the protobuf `started` / `completed` timestamps when both are present.
+
+Override presentation with a global Lua callback (return `1` to suppress the default ZON printer):
+
+```lua
+function report(rec)
+    if rec.level == "note" and type(rec.details) == "table" then
+        local d = rec.details
+        if d.kind == "vertex" and d.phase == "done" then
+            io.stderr:write(string.format(" => %s  %.1fs\n", d.name, (d.duration_ms or 0) / 1000))
+            return 1
+        end
+    end
+    return 0 -- keep default ZON for everything else
+end
+```
+
+Inside a custom task you can also issue Docker calls directly with the run-context helpers `mana.run.call_docker_rest` and `mana.run.call_docker_buildkit`.
+
+### Rebinding the Docker endpoint (in-process)
+
+The Docker client reads `DOCKER_HOST` once at process start. To switch the daemon endpoint without restarting mana (for example after a POC sets a different context socket):
+
+```lua
+mana.run.docker_set_host("unix:///var/run/docker.sock")
+-- or after exporting DOCKER_HOST in the process environment:
+mana.run.docker_rebind_from_env()
+```
+
+Rebind drains the idle connection pool so no connection opened against the previous host is reused. It fails if a hijack session (`hijack_mode = "session"`) is still open. Do not rebind while Docker REST or hijack tasks are in flight; in-flight REST calls that already hold a connection finish against the previous host.
+
+ These perform the request immediately and return the decoded response (they do not declare a named task in the DAG):
+
+Optional extra HTTP headers (for example registry authentication) can be passed as a fifth argument to the REST helpers. Values must be strings; header names must be valid HTTP tokens. `Content-Type` for JSON bodies is still set by mana itself.
+
+```lua
+-- After `docker login` (or Auth.login_task), push/pull helpers attach this automatically.
+local headers = { ["X-Registry-Auth"] = auth.encode_registry_auth("user", "pass", "registry.example.com") }
+mana.run.call_docker_rest("v1.56", "/images/registry.example.com/app/push", "POST", mana.json.EMPTY_OBJECT, headers)
+```
+
+### REST API surface
+
+Three specialised entry points keep exclusive / conditional options invisible:
+
+| Function (run / build) | Purpose |
+|------------------------|---------|
+| `call_docker_rest` / `add_docker_rest_task` | JSON in / JSON out (optional headers only) |
+| `call_docker_rest_raw` / `add_docker_rest_raw_task` | Raw response written to `output_path`; optional tagged `body` |
+| `call_docker_rest_hijack` / `add_docker_rest_hijack_task` | Hijacked stream; options live only in `hijack_opts` |
+
+**Happy path (JSON):**
 
 ```lua
 function run:printPlatformAndSayHello(outputs, build_data)
-    local version = mana.run.call_docker_rest("v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
+    local version = mana.run.call_docker_rest("v1.56", "/version", "GET", mana.json.EMPTY_OBJECT)
     io.stderr:write(version[1].Platform.Name .. "\n")
 end
 
@@ -292,7 +355,129 @@ function build:hello()
 end
 ```
 
+**Raw response** - signature:
+
+```lua
+mana.run.call_docker_rest_raw(api, endpoint, method, params, output_path [, headers] [, opts])
+```
+
+`opts` may contain a tagged `body` table:
+
+```lua
+body = { kind = "file", path = "/tmp/foo.tar" }       -- buffered (size-capped)
+     | { kind = "stdin" }                             -- buffered from process stdin
+     | { kind = "stream", path = "/tmp/foo.tar" }     -- streaming file (Content-Length, no size cap)
+     | { kind = "stream_stdin" }                      -- streaming stdin (chunked, no size cap)
+```
+
+Buffered `file` / `stdin` share an in-process size cap (512 MiB). Streaming
+variants (`stream` / `stream_stdin`) never materialise the full body in the
+process heap and are the preferred path for large uploads such as
+`POST /images/load`.
+
+```lua
+-- Save an image tarball to disk
+mana.run.call_docker_rest_raw("v1.56", "/images/alpine/get", "GET",
+    mana.json.EMPTY_OBJECT, "/tmp/alpine.tar")
+
+-- Load from a local tar (streaming; preferred for large archives)
+mana.run.call_docker_rest_raw("v1.56", "/images/load", "POST",
+    mana.json.EMPTY_OBJECT, "/dev/null", nil,
+    { body = { kind = "stream", path = "/tmp/alpine.tar" } })
+
+-- Load from a pipe (streaming, chunked; e.g. `cat image.tar | mana ...`)
+mana.run.call_docker_rest_raw("v1.56", "/images/load", "POST",
+    mana.json.EMPTY_OBJECT, "/dev/null", nil,
+    { body = { kind = "stream_stdin" } })
+
+-- Buffered variants remain available when the body is small and already in memory
+mana.run.call_docker_rest_raw("v1.56", "/images/load", "POST",
+    mana.json.EMPTY_OBJECT, "/dev/null", nil,
+    { body = { kind = "file", path = "/tmp/small.tar" } })
+```
+
+**Hijack** - signature:
+
+```lua
+mana.run.call_docker_rest_hijack(api, endpoint, method, params, hijack_opts [, headers])
+```
+
+`hijack_opts` keys:
+
+| Key | Meaning |
+|-----|---------|
+| `mode` | `"collect"` (default) - drain until EOF, demux offline; `"session"` - live stdio, optional concurrent stdin |
+| `tty` | Raw byte stream (no multiplex headers) |
+| `stdio` | Mirror demuxed output to this process (default true) |
+| `stdin` | With `mode = "session"`, copy process stdin to the Engine stream |
+| `start_after_attach` | After upgrade on `/containers/{id}/attach`, POST `/start` on a separate connection |
+| `body` | Optional tagged body (`{ kind = "file", path = "..." }` or `{ kind = "stdin" }`) |
+
+Only one `session` hijack runs at a time (`interactive_mutex`). Local terminal raw mode and SIGWINCH resize are not applied automatically.
+
+```lua
+mana.run.call_docker_rest_hijack("v1.56",
+    "/containers/" .. id .. "/attach?stream=true&stdout=true&stderr=true&stdin=true",
+    "POST", mana.json.EMPTY_OBJECT, {
+        mode = "session",
+        tty = false,
+        stdio = true,
+        stdin = true,
+    })
+```
+
 ---
+
+
+
+### Registry / HTTP REST
+
+| Function (run / build) | Purpose |
+|------------------------|---------|
+| `call_registry_rest` / `add_registry_rest_task` | HTTP(S) JSON request to a user-supplied base URL |
+
+```lua
+mana.run.call_registry_rest(base_url, path, method, params [, opts])
+-- opts.headers : string->string (Accept, Authorization, ...)
+-- opts.insecure : reserved
+
+local data = mana.run.call_registry_rest(
+  "https://registry-1.docker.io",
+  "/v2/library/alpine/manifests/latest",
+  "GET",
+  mana.json.EMPTY_OBJECT,
+  { headers = { ["Accept"] = "application/vnd.docker.distribution.manifest.v2+json" } }
+)
+```
+
+Connections are short-lived and never enter the Docker Engine idle pool.
+TLS uses system defaults; `insecure` is accepted but not yet applied.
+
+**Response shape.** On success the return value is a one-element array whose
+element is the parsed JSON body (or a raw string when the body is not JSON).
+Successful JSON-object bodies may also carry `Docker-Content-Digest` and
+`Content-Type` fields copied from the response headers when those keys are
+absent from the document.
+
+**HTTP 401 / 403 (auth challenge).** Instead of raising an error, the call
+returns a normal Lua value whose array element is a structured object:
+
+```lua
+{
+  status = 401,  -- or 403
+  www_authenticate = 'Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:library/alpine:pull"',
+  body = { ... },  -- parsed error body, raw string, or empty object
+}
+```
+
+Callers (including the docker-cli POC `docker.registry` helper) parse
+`www_authenticate`, request a Bearer token from the realm, and retry with
+`Authorization`. Other non-2xx statuses still raise `RegistryHttpStatus`.
+
+The POC `docker.registry.fetch_manifest` additionally supports
+`opts.platform = "os/arch[/variant]"` to resolve multi-arch manifest lists /
+OCI indexes to a single platform-specific image manifest.
+
 
 ## 8. Foreign Function Interface (FFI)
 
@@ -523,7 +708,7 @@ Type strings are normalised before lookup and storage:
 
 - leading/trailing whitespace is stripped,
 - runs of whitespace between keywords collapse to a single space
-  (`unsigned  long` ->  `unsigned long`),
+  (`unsigned  long` -> `unsigned long`),
 - spaces adjacent to declarator punctuation are removed
   (`int *`, `int*`, and ` int  * ` all map to `int*`).
 
@@ -585,10 +770,6 @@ Because tasks run concurrently, any resource obtained from C (file descriptors, 
 
 Prefer returning values through the `outputs` table. When a true shared mutable cell is unavoidable, create a mutex in the build context and bracket every access.
 
-### Teal configurations
-
-Teal support is planned. Keep the same `build:` / `run:` naming convention. Once the loader is wired, the extra static checks will catch many of the classic "wrong type passed to FFI" mistakes early. At the present commit the loader only reads `mana.lua`.
-
 ---
 
 ## 10. Reference
@@ -598,12 +779,15 @@ Teal support is planned. Keep the same `build:` / `run:` naming convention. Once
 | Function | Purpose |
 |----------|---------|
 | `mana.build.add_custom_task(fn, build_data)` | Declare a custom task; returns `Task` |
-| `mana.build.add_docker_rest_task(api_version, path, method, body)` | Declare a Docker REST task; returns `Task` |
+| `mana.build.add_docker_rest_task(api_version, path, method, body [, headers])` | Declare Docker REST task (JSON in/out); returns `Task` |
+| `mana.build.add_registry_rest_task(base_url, path, method, body [, opts])` | Declare registry HTTP(S) REST task; returns `Task` |
+| `mana.build.add_docker_rest_raw_task(api, path, method, body, output_path [, headers] [, opts])` | Declare Docker REST task with raw response to `output_path` |
+| `mana.build.add_docker_rest_hijack_task(api, path, method, body, hijack_opts [, headers])` | Declare Docker REST hijack task |
 | `mana.build.add_docker_buildkit_task(api_version, context, tag, body)` | Declare a BuildKit image-build task; returns `Task` |
 | `mana.build.add_mutex()` | Create a mutex; returns `Mutex` |
 | `Task:depends_on(parent)` | Add a hard dependency edge |
 | `Task:runs_after(parent)` | Add a soft dependency edge |
-| `Task.output` | JSON result of the task (or `JSON_NULL`) |
+| `Task.output` | JSON result of the task (or `mana.json.NULL`) |
 | `Task.status` | `"ok"` / `"failed"` / `"skipped"` / ... |
 | `Task.error_id` | Error name when failed/skipped, else `nil` |
 | `Task.id` | Internal id (reports / debug) |
@@ -612,8 +796,13 @@ Teal support is planned. Keep the same `build:` / `run:` naming convention. Once
 
 | Function | Purpose |
 |----------|---------|
-| `mana.run.call_docker_rest(api_version, path, method, body)` | Immediate Docker REST call |
+| `mana.run.call_docker_rest(api_version, path, method, body [, headers])` | Immediate Docker REST call (JSON in/out) |
+| `mana.run.call_registry_rest(base_url, path, method, body [, opts])` | Immediate registry HTTP(S) REST call |
+| `mana.run.call_docker_rest_raw(api, path, method, body, output_path [, headers] [, opts])` | Immediate REST call; raw response to `output_path` |
+| `mana.run.call_docker_rest_hijack(api, path, method, body, hijack_opts [, headers])` | Immediate REST hijack call |
 | `mana.run.call_docker_buildkit(api_version, context, tag, body)` | Immediate BuildKit build |
+| `mana.run.docker_set_host(docker_host)` | Rebind Docker client to a new host URI |
+| `mana.run.docker_rebind_from_env()` | Rebind Docker client from current `DOCKER_HOST` |
 | `Mutex:lock()` | Acquire a mutex |
 | `Mutex:unlock()` | Release a mutex |
 
@@ -750,9 +939,7 @@ Selected `mana.ffi.*` functions:
 
 ## 11. Known limitations (0.1.0 alpha)
 
-- No `--file` / `-f` option; configuration is always `./mana.lua`.
 - No CLI flag to set the log level.
-- Teal loader not yet implemented.
 - Variadic callbacks remain unsupported.
 - First-class `va_list` is supported as an opaque ABI object; `va_arg` helpers are not yet provided.
 - The project is Linux-only.
@@ -761,3 +948,34 @@ Selected `mana.ffi.*` functions:
   between observations can still clobber libc errno.
 
 This document will grow as the 0.1.0 milestone is completed. Contributions that keep the same explicit, no-magic style are welcome.
+
+
+### Interactive hijack and the task graph
+
+`hijack_mode=session` serialises on a process-wide Docker client lock (`interactive_mutex`)
+so concurrent DAG workers cannot interleave process stdio. Prefer a single interactive
+task (or a clear dependency chain) in declarative mana graphs. Local terminal raw mode
+and SIGWINCH resize are not applied automatically.
+
+
+### Attach-then-start (`start_after_attach`)
+
+For non-detach `docker run` parity, open a hijack attach first, then start the
+container so no early output is lost:
+
+```lua
+mana.run.call_docker_rest_hijack(ver, "/containers/" .. id .. "/attach",
+  "POST", {
+    stream = true,
+    stdout = true,
+    stderr = true,
+  }, {
+    mode = "session",
+    start_after_attach = true, -- POST /containers/{id}/start after upgrade
+    tty = false,
+    stdio = true,
+  })
+```
+
+`start_after_attach` only applies when the endpoint is `/containers/{id}/attach`.
+The start request uses a separate connection; the hijacked socket is never reused.

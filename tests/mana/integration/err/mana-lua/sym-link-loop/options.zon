@@ -2,7 +2,7 @@
     .args = .{
         "getPlatform",
     },
-    .err = "ScriptSymLinkLoop",
+    .err = "LuaSymLinkLoop",
     .runs = .{
         .{},
         .{

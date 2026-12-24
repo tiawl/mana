@@ -14,6 +14,10 @@
 //! - `clone` / `push` pre-size arrays and objects up-front.
 //! - Empty tables and pure scalar paths avoid unnecessary work.
 //! - Prefer `Ref` + retain/release over `clone` when the goal is sharing.
+//! - `Ref.initOwned` takes ownership of a gpa-built tree with no copy; use it
+//!   for Docker responses and other freshly allocated documents.
+//! - `Ref.initFromArena` promotes a request-local arena so the tree need not
+//!   be walked or cloned on release either.
 //! - `fromLuaToRef` retains the underlying document when the Lua value is a
 //!   root `View` (no deep copy); nested Views still clone the sub-tree.
 //! - `pushRef` / `View` expose a refcounted document to Lua as userdata with
@@ -22,6 +26,7 @@
 
 const std = @import("std");
 const zlua = @import("zlua");
+const pkg = @import("pkg");
 
 // Unique light-userdata address used to represent JSON null in Lua.
 // Plain Lua nil would collapse with "missing key" / empty slots, so a
@@ -53,6 +58,8 @@ fn isObjectMetatable(vm: *zlua.Lua, index: i32) bool {
     return has_metatable;
 }
 
+const OBJECT_MT_NAME = pkg.name ++ ".json.Object";
+
 // Lazily create (and cache in the registry) the metatable that marks a Lua
 // table as an empty JSON object rather than an empty array.
 fn getOrCreateObjectMetatable(vm: *zlua.Lua) void {
@@ -60,7 +67,7 @@ fn getOrCreateObjectMetatable(vm: *zlua.Lua) void {
     const REGISTRY_FIELD_LEN = 1;
     const NEW_TABLE = -2;
     const METATABLE = -1;
-    _ = vm.getField(zlua.registry_index, "json.object_metatable");
+    _ = vm.getField(zlua.registry_index, OBJECT_MT_NAME);
     if (vm.typeOf(REGISTRY_FIELD) == .table) return;
     vm.pop(REGISTRY_FIELD_LEN);
 
@@ -69,7 +76,7 @@ fn getOrCreateObjectMetatable(vm: *zlua.Lua) void {
     vm.setPtrRaw(NEW_TABLE, @constCast(object_metatable_marker));
 
     vm.pushValue(METATABLE);
-    vm.setField(zlua.registry_index, "json.object_metatable");
+    vm.setField(zlua.registry_index, OBJECT_MT_NAME);
 }
 
 fn pushJsonEmptyObject(vm: *zlua.Lua) void {
@@ -83,105 +90,32 @@ fn pushNull(vm: *zlua.Lua) void {
     vm.pushLightUserdata(@constCast(null_sentinel));
 }
 
-// Install JSON_NULL and JSON_EMPTY_OBJECT globals so user scripts can
+// Install mana.json.NULL and mana.json.EMPTY_OBJECT globals so user scripts can
 // construct the sentinel values explicitly.  Also registers the View
 // metatable used by pushRef.
 pub fn setGlobals(vm: *zlua.Lua) void {
+    const MANA_NS_NPOS = -2;
+    const JSON_NS_NPOS = -2;
+
+    if (vm.getGlobal(pkg.name) != .table) {
+        vm.pop(1);
+        vm.newTable();
+        vm.setGlobal(pkg.name);
+        _ = vm.getGlobal(pkg.name);
+    }
+
+    // json root table
+    vm.newTable();
+
     pushNull(vm);
-    vm.setGlobal("JSON_NULL");
+    vm.setField(JSON_NS_NPOS, "NULL");
     pushJsonEmptyObject(vm);
-    vm.setGlobal("JSON_EMPTY_OBJECT");
+    vm.setField(JSON_NS_NPOS, "EMPTY_OBJECT");
     ensureViewMetatable(vm); // stack-neutral; metatable lives in the registry
-}
 
-// Free every heap allocation owned by `jv` (strings, keys, nested
-// arrays/objects).  Scalar tags need no cleanup.
-//
-// Walk is iterative (explicit stack) so deeply nested documents cannot
-// overflow the call stack.  Falls back to recursive only if the work stack
-// cannot be allocated (extreme OOM).
-pub fn free(gpa: std.mem.Allocator, jv: *std.json.Value) void {
-    const Frame = struct {
-        value: *std.json.Value,
-        // When true, children have been pushed; deinit the container and pop.
-        finishing: bool,
-    };
-
-    var stack: std.ArrayList(Frame) = .empty;
-    defer stack.deinit(gpa);
-
-    stack.append(gpa, .{ .value = jv, .finishing = false }) catch {
-        freeRecursive(gpa, jv);
-        return;
-    };
-
-    while (stack.items.len > 0) {
-        const top = &stack.items[stack.items.len - 1];
-
-        if (top.finishing) {
-            switch (top.value.*) {
-                .array => |*a| a.deinit(),
-                .object => |*o| o.deinit(gpa),
-                else => {},
-            }
-            top.value.* = .null;
-            _ = stack.pop();
-            continue;
-        }
-
-        switch (top.value.*) {
-            .number_string, .string => |s| {
-                gpa.free(s);
-                top.value.* = .null;
-                _ = stack.pop();
-            },
-            .array => |*a| {
-                // Push children first; when we return here finishing is set.
-                // Capture index before appends - ArrayList growth would invalidate `top`.
-                const frame_i = stack.items.len - 1;
-                for (a.items) |*item| stack.append(gpa, .{ .value = item, .finishing = false }) catch freeRecursive(gpa, item);
-                stack.items[frame_i].finishing = true;
-            },
-            .object => |*o| {
-                // Free keys now (ObjectMap.deinit does not).  Push values so
-                // they are freed before we deinit the map storage.
-                const frame_i = stack.items.len - 1;
-                var it = o.iterator();
-                while (it.next()) |entry| {
-                    gpa.free(entry.key_ptr.*);
-                    entry.key_ptr.* = "";
-                    stack.append(gpa, .{ .value = entry.value_ptr, .finishing = false }) catch {
-                        freeRecursive(gpa, entry.value_ptr);
-                    };
-                }
-                stack.items[frame_i].finishing = true;
-            },
-            else => {
-                // null, bool, integer, float
-                _ = stack.pop();
-            },
-        }
-    }
-}
-
-fn freeRecursive(gpa: std.mem.Allocator, jv: *std.json.Value) void {
-    switch (jv.*) {
-        .number_string, .string => |s| gpa.free(s),
-        .array => |*a| {
-            for (a.items) |*item| freeRecursive(gpa, item);
-            a.deinit();
-        },
-        .object => |*o| {
-            var it = o.iterator();
-            while (it.next()) |*entry| {
-                gpa.free(entry.key_ptr.*);
-                freeRecursive(gpa, entry.value_ptr);
-            }
-            o.deinit(gpa);
-        },
-        else => {},
-    }
-    jv.* = .null;
+    // Publish
+    vm.setField(MANA_NS_NPOS, "json");
+    vm.pop(1);
 }
 
 // Reference-counted JSON document.
@@ -191,47 +125,15 @@ fn freeRecursive(gpa: std.mem.Allocator, jv: *std.json.Value) void {
 // is done with `retain` / `release` instead of deep-copying the tree.
 // Counter operations are atomic so concurrent scheduler tasks can safely
 // share outputs.
-pub const Ref = struct {
-    gpa: std.mem.Allocator,
-    refs: std.atomic.Value(usize),
-    value: std.json.Value,
+pub const Ref = @import("JsonRef.zig");
 
-    // Take ownership of `value`.  Initial refcount is 1.
-    pub fn init(gpa: std.mem.Allocator, value: std.json.Value) std.mem.Allocator.Error!*Ref {
-        const self = try gpa.create(Ref);
-        self.* = .{
-            .gpa = gpa,
-            .refs = .init(1),
-            .value = value,
-        };
-        return self;
-    }
-
-    // Bump the refcount.  Returns `self` for fluent use.
-    pub fn retain(self: *Ref) *Ref {
-        _ = self.refs.fetchAdd(1, .monotonic);
-        return self;
-    }
-
-    // Drop a reference.  When the count reaches zero the value tree and the
-    // `Ref` allocation itself are freed.
-    pub fn release(self: *Ref) void {
-        if (self.refs.fetchSub(1, .release) == 1) {
-            // Synchronise with the last retain so value accesses happen-before free.
-            _ = self.refs.load(.acquire);
-            free(self.gpa, &self.value);
-            self.gpa.destroy(self);
-        }
-    }
-
-    pub fn get(self: *const Ref) *const std.json.Value {
-        return &self.value;
-    }
-
-    pub fn getMut(self: *Ref) *std.json.Value {
-        return &self.value;
-    }
-};
+// Free every heap allocation owned by `jv` (strings, keys, nested
+// arrays/objects).  Scalar tags need no cleanup.
+//
+// Walk is iterative (explicit stack) so deeply nested documents cannot
+// overflow the call stack.  Falls back to recursive only if the work stack
+// cannot be allocated (extreme OOM).
+pub const free = Ref.free;
 
 // Shared Ref handles in Lua (View userdata)
 //
@@ -247,10 +149,10 @@ pub const Ref = struct {
 // Concurrent readers are fine - the value tree is immutable after the
 // producing task finishes (release-store on `finished`).
 
-const VIEW_METATABLE_NAME = "json.View";
+const VIEW_MT_NAME = pkg.name ++ ".json.View";
 
 // Lua userdata payload for a shared JSON document (or a sub-tree thereof).
-pub const View = struct {
+const View = struct {
     ref: *Ref,
     // Points into `ref.value` (or equals `&ref.value` for the root).
     value: *const std.json.Value,
@@ -259,7 +161,7 @@ pub const View = struct {
 fn isViewUserdata(vm: *zlua.Lua, index: i32) bool {
     if (vm.typeOf(index) != .userdata) return false;
     vm.getMetatable(index) catch return false;
-    _ = vm.getField(zlua.registry_index, VIEW_METATABLE_NAME);
+    _ = vm.getField(zlua.registry_index, VIEW_MT_NAME);
     const ok = vm.typeOf(-1) == .table and vm.equalRaw(-1, -2);
     vm.pop(2);
     return ok;
@@ -274,7 +176,7 @@ fn getView(vm: *zlua.Lua, index: i32) ?*View {
 // leave values on the Lua stack (callers that need the metatable should
 // `getField` it themselves).
 fn ensureViewMetatable(vm: *zlua.Lua) void {
-    _ = vm.getField(zlua.registry_index, VIEW_METATABLE_NAME);
+    _ = vm.getField(zlua.registry_index, VIEW_MT_NAME);
     if (vm.typeOf(-1) == .table) {
         vm.pop(1);
         return;
@@ -296,10 +198,10 @@ fn ensureViewMetatable(vm: *zlua.Lua) void {
     vm.setField(-2, "__gc");
     // Mark as View so isViewUserdata can identify it.
     vm.pushBoolean(true);
-    vm.setField(-2, VIEW_METATABLE_NAME);
+    vm.setField(-2, VIEW_MT_NAME);
 
     vm.pushValue(-1);
-    vm.setField(zlua.registry_index, VIEW_METATABLE_NAME);
+    vm.setField(zlua.registry_index, VIEW_MT_NAME);
     vm.pop(1); // keep registry entry only; leave stack clean
 }
 
@@ -312,7 +214,7 @@ fn pushView(vm: *zlua.Lua, ref: *Ref, value: *const std.json.Value) void {
         .ref = ref.retain(),
         .value = value,
     };
-    _ = vm.getField(zlua.registry_index, VIEW_METATABLE_NAME);
+    _ = vm.getField(zlua.registry_index, VIEW_MT_NAME);
     vm.setMetatable(-2);
 }
 
@@ -698,9 +600,9 @@ pub fn fromLua(vm: *zlua.Lua, index: i32) !std.json.Value {
 // When `index` is a root `View` (pointing at the whole `Ref` document),
 // this retains the existing `Ref` and returns it - no deep copy.  Nested
 // Views (sub-trees) still clone the pointed-to sub-tree into a new `Ref`.
-// Non-View values go through `fromLua` then `Ref.init`.
+// Non-View values go through `fromLua` then `Ref.initOwned`.
 //
-// Prefer this over `fromLua` + `Ref.init` when the result will be stored as
+// Prefer this over `fromLua` + `Ref.initOwned` when the result will be stored as
 // a task output or otherwise shared, so scripts that return dependency
 // outputs unchanged avoid an O(tree) clone.
 pub fn fromLuaToRef(vm: *zlua.Lua, index: i32) (std.mem.Allocator.Error || error{ UnsupportedLuaType, UnsupportedLuaKeyType, ExpectedString, ExpectedInteger, ExpectedNumber })!*Ref {
@@ -713,10 +615,18 @@ pub fn fromLuaToRef(vm: *zlua.Lua, index: i32) (std.mem.Allocator.Error || error
         // Nested view: independent snapshot of the sub-tree.
         var copied = try clone(gpa, view.value);
         errdefer free(gpa, &copied);
-        return try Ref.init(gpa, copied);
+        return try Ref.initOwned(gpa, copied);
     }
 
     var value = try fromLua(vm, idx);
     errdefer free(gpa, &value);
-    return try Ref.init(gpa, value);
+    return try Ref.initOwned(gpa, value);
+}
+
+pub fn fromAny(allocator: std.mem.Allocator, value: anytype) !std.json.Value {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try std.json.Stringify.value(value, .{}, &aw.writer);
+    const owned = try allocator.dupe(u8, aw.written());
+    return try std.json.parseFromSliceLeaky(std.json.Value, allocator, owned, .{});
 }

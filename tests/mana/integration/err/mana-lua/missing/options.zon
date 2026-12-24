@@ -2,7 +2,7 @@
     .args = .{
         "dummy",
     },
-    .err = "ScriptMissing",
+    .err = "LuaMissing",
     .runs = .{
         .{},
         .{

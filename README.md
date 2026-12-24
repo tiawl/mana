@@ -1,10 +1,14 @@
 # mana
 
-A Docker Engine scheduler written for Teal wizards
+mana is a Docker Engine scheduler driven by a dual-context Lua scripting model:
+- build phase declares a DAG of request/custom tasks
+- run phase executes them concurrently
+It is directly inspired by the Zig compiler model
 
 ## Main principles
 
 * Asynchronicity
+* Dual context
 * User control
 * Linux-only tool ?
 * ...

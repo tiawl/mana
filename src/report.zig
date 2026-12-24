@@ -7,15 +7,21 @@
 //! when a script fails.
 //!
 //! Intended import name is `report`, so public names avoid a redundant
-//! `report.` prefix (e.g. `report.fail`, not `report.fail`).
+//! `report.` prefix (e.g. `fail`, not `report.fail`).
 
 const std = @import("std");
 const zlua = @import("zlua");
+const json = @import("json");
+const pkg = @import("pkg");
 
 const Color = enum {
     red,
     orange,
     yellow,
+    green,
+    cyan,
+    blue,
+    purple,
     pink,
 
     fn esc(self: @This()) []const u8 {
@@ -23,6 +29,10 @@ const Color = enum {
             .red => "\x1b[38;5;196m",
             .orange => "\x1b[38;5;208m",
             .yellow => "\x1b[38;5;226m",
+            .green => "\x1b[38;5;46m",
+            .cyan => "\x1b[38;5;51m",
+            .blue => "\x1b[38;5;33m",
+            .purple => "\x1b[38;5;93m",
             .pink => "\x1b[38;5;201m",
         };
     }
@@ -68,19 +78,35 @@ fn init(writer: *std.Io.Writer) struct { std.zon.Serializer, std.Io.Terminal } {
     };
 }
 
-fn Debug(comptime Details: type) type {
+fn NonError(comptime Details: type, comptime color: Color, comptime name: [:0]const u8) type {
     return struct {
         details: Details,
 
         pub fn format(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
             var serializer, var term = init(writer);
-            writer.writeAll(Color.pink.esc()) catch return error.WriteFailed;
+            writer.writeAll(color.esc()) catch return error.WriteFailed;
             var outer = try serializer.beginStruct(.{});
-            try outer.field("debug", self.details, .{});
+            try outer.field(name, self.details, .{});
             try outer.end();
             term.setColor(.reset) catch return error.WriteFailed;
         }
     };
+}
+
+fn Info(comptime Details: type) type {
+    return NonError(Details, Color.green, "info");
+}
+
+fn Note(comptime Details: type) type {
+    return NonError(Details, Color.cyan, "note");
+}
+
+fn Debug(comptime Details: type) type {
+    return NonError(Details, Color.blue, "debug");
+}
+
+fn Verbose(comptime Details: type) type {
+    return NonError(Details, Color.purple, "verbose");
 }
 
 // Build a colourised, ZON-formatted log record type for a given severity.
@@ -114,17 +140,13 @@ fn LevelMessage(comptime level_name: []const u8, comptime color: Color, comptime
 
 const Warning = LevelMessage("warning", .yellow, null);
 const Error = LevelMessage("error", .red, null);
-const Fatal = LevelMessage("fatal", .orange, "Please open an issue here: https://github.com/tiawl/mana/issues");
+const Fatal = LevelMessage("fatal", .orange, "Please open an issue here: " ++ pkg.issue_tracker_url);
 
 // Non-terminating printers.  warn/debug return to the caller; the noreturn
 // wrappers err() / fatal() below print and then exit.
 pub const Logger = struct {
-    pub fn debug(details: anytype) void {
-        std.debug.print("{f}\n", .{Debug(@TypeOf(details)){ .details = details }});
-    }
-
-    pub fn warn(e: anyerror, message: []const u8, details: anytype) void {
-        std.debug.print("{f}\n", .{Warning(@TypeOf(details)){
+    pub fn err(e: anyerror, message: []const u8, details: anytype) void {
+        std.debug.print("{f}\n", .{Error(@TypeOf(details)){
             .id = e,
             .message = message,
             .details = details,
@@ -139,12 +161,28 @@ pub const Logger = struct {
         }});
     }
 
-    pub fn err(e: anyerror, message: []const u8, details: anytype) void {
-        std.debug.print("{f}\n", .{Error(@TypeOf(details)){
+    pub fn warn(e: anyerror, message: []const u8, details: anytype) void {
+        std.debug.print("{f}\n", .{Warning(@TypeOf(details)){
             .id = e,
             .message = message,
             .details = details,
         }});
+    }
+
+    pub fn info(details: anytype) void {
+        std.debug.print("{f}\n", .{Info(@TypeOf(details)){ .details = details }});
+    }
+
+    pub fn note(details: anytype) void {
+        std.debug.print("{f}\n", .{Note(@TypeOf(details)){ .details = details }});
+    }
+
+    pub fn debug(details: anytype) void {
+        std.debug.print("{f}\n", .{Debug(@TypeOf(details)){ .details = details }});
+    }
+
+    pub fn verbose(details: anytype) void {
+        std.debug.print("{f}\n", .{Verbose(@TypeOf(details)){ .details = details }});
     }
 };
 
@@ -155,6 +193,11 @@ pub const Logger = struct {
 // If the user's mana.lua defines a global `function report(rec) ... end`, the
 // scripting layer installs a Context.  Every structured record passes
 // through that callback before (or instead of) the default ZON printer.
+//
+// `rec.details` is a **Lua table** (or JSON null) built from the Zig details
+// value via std.json (Zig -> JSON text -> std.json.Value -> json.push).  The
+// default ZON printer does **not** use this table; it formats the original
+// Zig value when the callback returns 0 / is absent.
 //
 // Integer return codes from `report`:
 //   0 (or nil / non-integer)  default     - mana prints the ZON record;
@@ -195,12 +238,15 @@ pub const Action = enum(i32) {
 };
 
 // Installed by the scripting layer when a global `report` function exists.
-// `call` receives stringly-typed fields so it can push a Lua table without
-// depending on Zig anytype details.  `exit_code` is non-null only for the
-// final process-exit report (`level == "exit"`).
+//
+// `call` receives structured `details` as a `std.json.Value` so the scripting
+// layer can push a real Lua table (via json.push).  The default ZON printer
+// never uses this value - it always formats the original Zig `details`
+// anytype.  `exit_code` is non-null only for the final process-exit report
+// (`level == "exit"`).
 pub const Context = struct {
     userdata: *anyopaque,
-    call: *const fn (ctx: *Context, level: []const u8, id: []const u8, message: []const u8, details: []const u8, exit_code: ?u8) Action,
+    call: *const fn (ctx: *Context, level: []const u8, id: []const u8, message: []const u8, details: *const std.json.Value, exit_code: ?u8) Action,
 };
 
 var report_mutex: std.Io.Mutex = .init;
@@ -238,7 +284,12 @@ pub fn clear() void {
     report_io = null;
 }
 
-fn dispatchReport(level: []const u8, id: []const u8, message: []const u8, details: []const u8, exit_code: ?u8) Action {
+// Dispatch a structured record to the user `report` callback when installed.
+//
+// - No callback / lock failure / nested report -> `.default` (caller prints ZON).
+// - Callback present -> `details` is converted to JSON **only for Lua**; the
+//   default printer still uses the original Zig value when action is `.default`.
+fn dispatchStructured(level: []const u8, id: []const u8, message: []const u8, details: anytype, exit_code: ?u8) Action {
     // Nested report from inside a callback: skip both re-entry into the
     // user callback and the default printer (returning .handled).
     if (report_depth > 0) return .handled;
@@ -246,25 +297,35 @@ fn dispatchReport(level: []const u8, id: []const u8, message: []const u8, detail
     report_mutex.lock(io) catch return .default;
     defer report_mutex.unlock(io);
     const ctx = report_context orelse return .default;
+
     report_depth += 1;
     defer report_depth -= 1;
-    return ctx.call(ctx, level, id, message, details, exit_code);
+
+    // Short-lived arena for the JSON tree passed to Lua.  Freed when this
+    // function returns (after the callback has finished reading it).
+    var arena_instance: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_instance.deinit();
+    const arena = arena_instance.allocator();
+
+    const json_details: std.json.Value = json.fromAny(arena, details) catch .{ .null = {} };
+    return ctx.call(ctx, level, id, message, &json_details, exit_code);
 }
 
-fn formatDetails(details: anytype) []const u8 {
-    // Best-effort; empty on failure so reporting never becomes fallible.
-    return std.fmt.allocPrint(std.heap.page_allocator, "{any}", .{details}) catch "<details>";
-}
-
-fn freeDetails(s: []const u8) void {
-    if (s.len == 0 or std.mem.eql(u8, s, "<details>")) return;
-    std.heap.page_allocator.free(s);
+// Like `dispatchStructured` but with no details payload (Lua gets JSON null).
+fn dispatchEmpty(level: []const u8, id: []const u8, message: []const u8, exit_code: ?u8) Action {
+    if (report_depth > 0) return .handled;
+    const io = report_io orelse return .default;
+    report_mutex.lock(io) catch return .default;
+    defer report_mutex.unlock(io);
+    const ctx = report_context orelse return .default;
+    report_depth += 1;
+    defer report_depth -= 1;
+    const null_details: std.json.Value = .null;
+    return ctx.call(ctx, level, id, message, &null_details, exit_code);
 }
 
 fn dispatchTyped(level: []const u8, id: anyerror, message: []const u8, details: anytype) Action {
-    const details_str = formatDetails(details);
-    defer freeDetails(details_str);
-    return dispatchReport(level, @errorName(id), message, details_str, null);
+    return dispatchStructured(level, @errorName(id), message, details, null);
 }
 
 // Non-terminating reporters.
@@ -281,18 +342,30 @@ pub fn severe(id: anyerror, comptime message: []const u8, details: anytype) void
     if (!action.skipPrint()) Logger.fatal(id, message, details);
 }
 
-// Warning-level record.
 pub fn warn(id: anyerror, comptime message: []const u8, details: anytype) void {
     const action = dispatchTyped("warning", id, message, details);
     if (!action.skipPrint()) Logger.warn(id, message, details);
 }
 
-// Debug-level record.
+fn nonError(comptime fn_name: [:0]const u8, details: anytype) void {
+    const action = dispatchStructured(fn_name, "", "", details, null);
+    if (!action.skipPrint()) @field(Logger, fn_name)(details);
+}
+
+pub fn info(details: anytype) void {
+    nonError("info", details);
+}
+
+pub fn note(details: anytype) void {
+    nonError("note", details);
+}
+
 pub fn debug(details: anytype) void {
-    const details_str = formatDetails(details);
-    defer freeDetails(details_str);
-    const action = dispatchReport("debug", "", "", details_str, null);
-    if (!action.skipPrint()) Logger.debug(details);
+    nonError("debug", details);
+}
+
+pub fn verbose(details: anytype) void {
+    nonError("verbose", details);
 }
 
 // Reproducible error: print and exit with code 1, unless the user callback
@@ -321,9 +394,7 @@ pub fn fatal(id: anyerror, comptime message: []const u8, details: anytype) noret
 // Single exit path.  Emits a final `level = "exit"` report so the user can
 // observe the aggregated code and optionally claim termination (return 2).
 pub fn exit(code: ExitCode) noreturn {
-    const details_str = std.fmt.allocPrint(std.heap.page_allocator, "exit_code={d}", .{code.backingInt()}) catch "";
-    defer freeDetails(details_str);
-    const action = dispatchReport("exit", "", "process exit", details_str, code.backingInt());
+    const action = dispatchEmpty("exit", "", "process exit", code.backingInt());
     if (action.skipExit()) {
         std.debug.panic("report() returned 2 (claim_exit) for process exit but did not terminate the process", .{});
     }
@@ -352,7 +423,9 @@ pub const LuaError = struct {
     pub fn raise(self: *@This()) noreturn {
         // Details are already embedded in the formatted record; pass the error
         // name as id and let the default printer render the full structure.
-        const action = dispatchReport("error", @errorName(self.id), "Lua error", "", null);
+        // Lua callback gets JSON null for details (structured payload is only
+        // in the ZON printed form via format_fn).
+        const action = dispatchEmpty("error", @errorName(self.id), "Lua error", null);
         if (!action.skipPrint()) std.debug.print("{f}\n", .{self.*});
         self.destroy_fn(self.*);
         self.debug_info = null;
@@ -367,7 +440,7 @@ pub const LuaError = struct {
     // inside a custom task so the scheduler can mark that task failed and
     // continue.  Nulls owned pointers so a later `__gc` does not double-free.
     pub fn consume(self: *@This()) void {
-        const action = dispatchReport("error", @errorName(self.id), "Lua error", "", null);
+        const action = dispatchEmpty("error", @errorName(self.id), "Lua error", null);
         if (!action.skipPrint()) std.debug.print("{f}\n", .{self.*});
         self.destroy_fn(self.*);
         self.debug_info = null;
@@ -443,7 +516,7 @@ pub const lua = struct {
         u.format_fn = Formatter.format;
         u.destroy_fn = Formatter.destroy;
         const ERROR_NPOS = -2;
-        _ = vm.getGlobal("err");
+        _ = vm.getField(zlua.registry_index, pkg.name ++ ".Err");
         vm.setMetatable(ERROR_NPOS);
         vm.raiseError();
     }

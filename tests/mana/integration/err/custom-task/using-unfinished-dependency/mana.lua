@@ -3,7 +3,7 @@
 -- indexing it.  Task-scoped Lua runtime failure under isolation.
 
 function build:hello()
-    local get_docker_version = mana.build.add_docker_rest_task("v1.56", "/version", "GET", JSON_EMPTY_OBJECT)
+    local get_docker_version = mana.build.add_docker_rest_task("v1.56", "/version", "GET", mana.json.EMPTY_OBJECT)
     local hello_world = mana.build.add_custom_task(function(self, build_data)
         io.stderr:write(get_docker_version.output[1].Platform.Name .. "\n")
         return {

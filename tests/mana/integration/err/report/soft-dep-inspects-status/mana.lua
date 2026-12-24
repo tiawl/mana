@@ -15,8 +15,8 @@ function build:hello()
       error("expected boom.error_id to be set")
     end
     io.stderr:write("SOFT_RAN status=" .. boom.status .. " error_id=" .. tostring(boom.error_id) .. "\n")
-    -- boom.output is JSON_NULL for a failed dependency
-    return { saw_null = (boom.output == JSON_NULL) or (boom.output == nil) }
+    -- boom.output is mana.json.NULL for a failed dependency
+    return { saw_null = (boom.output == mana.json.NULL) or (boom.output == nil) }
   end, nil)
   after_boom:runs_after(boom)
 end
