@@ -1,0 +1,12 @@
+.{
+    .args = .{
+        "--file=alt.lua",
+        "hello",
+    },
+    .stderrEqual =
+    \\Hello from --file
+    ,
+    .runs = .{
+        .{},
+    },
+}

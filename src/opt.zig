@@ -35,12 +35,14 @@ fn desc(self: Options) []const u8 {
     return switch (self) {
         .help => "Print help information",
         .version => "Print version information",
+        .file => "Use PATH as the configuration file",
     };
 }
 
 fn param(comptime self: Options) []const u8 {
     return switch (self) {
-        inline .help, .version => "",
+        .help, .version => "",
+        .file => "PATH",
     };
 }
 
@@ -51,8 +53,10 @@ const Options = @Enum(
     enumConcatenatedBackingInt(OptionsWith1Param) ++ enumConcatenatedBackingInt(OptionsWithoutParam),
 );
 
-const OptionsWith1Param = enum(noreturn) {
+const OptionsWith1Param = enum(u8) {
     const tags = enumConcatenatedBackingInt(@This());
+
+    file = 'f',
 
     fn is(str: []const u8) bool {
         return std.meta.stringToEnum(@This(), str) != null;
@@ -197,6 +201,8 @@ pub const OptionsParser = struct {
     gpa: std.mem.Allocator,
     help: bool,
     version: bool,
+    // Explicit config path from `-f` / `--file`.
+    file: ?[:0]const u8,
     rule: [:0]const u8,
     rule_caught: bool,
     args: std.ArrayList([]const u8),
@@ -207,6 +213,7 @@ pub const OptionsParser = struct {
             .gpa = gpa,
             .help = false,
             .version = false,
+            .file = null,
             .rule = "",
             .rule_caught = false,
             .args = .empty,
@@ -215,6 +222,7 @@ pub const OptionsParser = struct {
 
     pub fn deinit(self: *@This()) void {
         if (self.rule.len > 0) self.gpa.free(self.rule);
+        if (self.file) |p| self.gpa.free(p);
         for (0..self.args.items.len) |i| self.gpa.free(self.args.items[i]);
         self.args.deinit(self.gpa);
         self.arena.deinit();
@@ -226,6 +234,11 @@ pub const OptionsParser = struct {
 
     fn needVersion(self: *@This()) void {
         self.version = true;
+    }
+
+    fn takeParam(self: *@This(), it: *ArgIterator, comptime opt: Options) [:0]const u8 {
+        const path_z = it.next() orelse report.err(error.MissingOptionArgument, "Option requires a path argument", .{ .option = long(opt) });
+        return self.gpa.dupeSentinel(u8, std.mem.span(path_z.ptr), 0) catch |err| report.fatal(err, "Occured when duping option path argument", .{ .option = long(opt), .path = path_z });
     }
 
     pub fn parse(self: *@This(), init_args: *const std.process.Args) void {
@@ -246,6 +259,10 @@ pub const OptionsParser = struct {
                     continue;
                 } else if (isUsed(.version, arg_z)) {
                     self.needVersion();
+                    continue;
+                } else if (isUsed(.file, arg_z)) {
+                    if (self.file) |old| self.gpa.free(old);
+                    self.file = self.takeParam(&it, .file);
                     continue;
                 }
             }

@@ -1,0 +1,9 @@
+.{
+    .args = .{
+        "-f",
+    },
+    .err = "MissingOptionArgument",
+    .runs = .{
+        .{},
+    },
+}

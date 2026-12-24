@@ -3431,9 +3431,7 @@ const Ffi = struct {
         const elem = self.cdataItem(vm, parent, index);
         if (vm.typeOf(arg) == .table and (elem.ctype.inner == .@"struct" or elem.ctype.inner == .@"union" or elem.ctype.inner == .array or elem.ctype.inner == .vector)) {
             self.initCDataFromArgs(vm, &elem, arg, arg);
-        } else {
-            elem.set(vm, arg);
-        }
+        } else elem.set(vm, arg);
     }
 
     fn initArrayFromTable(self: @This(), vm: *zlua.Lua, cd: *const CData, table_index: i32, len: u64) void {
@@ -3467,9 +3465,7 @@ const Ffi = struct {
             const elem = self.cdataItem(vm, cd, @intCast(filled));
             if (vm.typeOf(-1) == .table and (elem.ctype.inner == .@"struct" or elem.ctype.inner == .@"union" or elem.ctype.inner == .array or elem.ctype.inner == .vector)) {
                 self.initCDataFromArgs(vm, &elem, vm.getTop(), vm.getTop());
-            } else {
-                elem.set(vm, vm.getTop());
-            }
+            } else elem.set(vm, vm.getTop());
             vm.pop(1);
             filled += 1;
         }

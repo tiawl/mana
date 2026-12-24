@@ -1,0 +1,10 @@
+.{
+    .args = .{
+        "--file=does-not-exist.lua",
+        "hello",
+    },
+    .err = "ScriptMissing",
+    .runs = .{
+        .{},
+    },
+}

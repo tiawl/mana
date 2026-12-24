@@ -1,7 +1,7 @@
 //! Dual-context Lua scripting layer that drives the scheduler from user
 //! configuration.
 //!
-//! Loads the user's `mana.lua` (or Teal) script, exposes a restricted API
+//! Loads the user's `mana.lua` script, exposes a restricted API
 //! under the `mana` namespace during the *build* context
 //! (`mana.build.add_*_task` / `mana.build.add_mutex` constructors that return
 //! `Task` and `Mutex` userdata; dependencies via `Task:depends_on`) and a
@@ -16,9 +16,14 @@ const report = @import("report");
 const scheduler = @import("scheduler");
 const build_options = @import("build");
 
+// Optional explicit config path from CLI (`-f` / `--file`).
+// When `path` is null, the loader reads `mana.lua` from the current working directory.
+pub const ConfigSelection = struct {
+    path: ?[:0]const u8 = null,
+};
+
 const user_config = struct {
     const lua = build_options.name ++ ".lua";
-    const teal = build_options.name ++ ".tl";
 };
 
 var singleton: Script = undefined;
@@ -31,8 +36,8 @@ pub fn deinit() void {
     singleton.deinit();
 }
 
-pub fn build(rule: [:0]const u8, args: []const []const u8) void {
-    singleton.build(rule, args);
+pub fn build(rule: [:0]const u8, args: []const []const u8, config: ConfigSelection) void {
+    singleton.build(rule, args, config);
 }
 
 pub fn run() report.ExitCode {
@@ -337,18 +342,35 @@ const Script = struct {
     // mutex lock/unlock are methods on the returned Task / Mutex objects.
     // Stack-index constants below document the relative positions used while
     // constructing the err / Task / Mutex / build / run metatables.
-    pub fn build(self: *@This(), rule: [:0]const u8, args: []const []const u8) void {
+    fn readConfigFile(self: *@This(), path: []const u8) [:0]const u8 {
+        const cwd = std.Io.Dir.cwd();
+        return cwd.readFileAllocOptions(self.io, path, self.gpa, .unlimited, .of(u8), 0) catch |err| switch (err) {
+            error.AccessDenied => report.err(error.ScriptAccessDenied, "Not allowed to read configuration file", .{ .path = path }),
+            error.IsDir => report.err(error.ScriptIsDir, "Configuration path should be a file", .{ .path = path }),
+            error.FileNotFound => report.err(error.ScriptMissing, "Did not find configuration file", .{ .path = path }),
+            error.SymLinkLoop => report.err(error.ScriptSymLinkLoop, "Configuration path is a loop symlink", .{ .path = path }),
+            else => report.fatal(err, "Occured when reading configuration file", .{ .path = path }),
+        };
+    }
+
+    pub fn build(self: *@This(), rule: [:0]const u8, args: []const []const u8, config: ConfigSelection) void {
         if (rule.len == 0) report.err(error.EmptyRule, "Empty rule", .{});
 
-        const cwd = std.Io.Dir.cwd();
         if (user_config_script.len > 0) self.gpa.free(user_config_script);
-        user_config_script = cwd.readFileAllocOptions(self.io, user_config.lua, self.gpa, .unlimited, .of(u8), 0) catch |err| switch (err) {
-            error.AccessDenied => report.err(error.ScriptAccessDenied, "Not allowed to read " ++ user_config.lua, .{}),
-            error.IsDir => report.err(error.ScriptIsDir, user_config.lua ++ " should be a file", .{}),
-            error.FileNotFound => report.err(error.ScriptMissing, "Did not found " ++ user_config.lua, .{}),
-            error.SymLinkLoop => report.err(error.ScriptSymLinkLoop, user_config.lua ++ " is a loop symlink", .{}),
-            else => report.fatal(err, "Occured when reading " ++ user_config.lua, .{}),
-        };
+
+        // Explicit CLI path, otherwise read `mana.lua` from the current working directory.
+        if (config.path) |path| {
+            user_config_script = self.readConfigFile(path);
+        } else {
+            const cwd = std.Io.Dir.cwd();
+            user_config_script = cwd.readFileAllocOptions(self.io, user_config.lua, self.gpa, .unlimited, .of(u8), 0) catch |err| switch (err) {
+                error.AccessDenied => report.err(error.ScriptAccessDenied, "Not allowed to read " ++ user_config.lua, .{}),
+                error.IsDir => report.err(error.ScriptIsDir, user_config.lua ++ " should be a file", .{}),
+                error.FileNotFound => report.err(error.ScriptMissing, "Did not find " ++ user_config.lua, .{}),
+                error.SymLinkLoop => report.err(error.ScriptSymLinkLoop, user_config.lua ++ " is a loop symlink", .{}),
+                else => report.fatal(err, "Occured when reading " ++ user_config.lua, .{}),
+            };
+        }
         errdefer self.gpa.free(user_config_script);
 
         const call_script = self.gpa.print(
@@ -454,26 +476,13 @@ const Script = struct {
         _ = self.vm.getGlobal("build");
         self.vm.setMetatable(BUILD_INSTANCE_NPOS);
 
-        self.vm.doString(user_config_script) catch |err| {
-            var msg: [:0]const u8 = "Unknown error";
-            var lua_err: ?*report.LuaError = null;
-            if (self.vm.getTop() > 0) {
-                if (self.vm.typeOf(TOP_OF_STACK) == .userdata) {
-                    lua_err = self.vm.toUserdata(report.LuaError, TOP_OF_STACK) catch null;
-                } else msg = self.vm.toString(TOP_OF_STACK) catch msg;
-            }
-            self.vm.pop(1);
-            if (lua_err) |l| l.raise();
-            switch (err) {
-                error.LuaSyntax, error.LuaRuntime => report.err(error.BuildContextLuaDoString, "Occured when running the build script", .{ .script = user_config_script, .msg = msg, .err = @errorName(err) }),
-                else => report.fatal(err, "Occured when running the build script", .{ .script = user_config_script, .msg = msg }),
-            }
-        };
+        // Load user config.
+        self.loadLuaConfig(user_config_script);
 
         // Optional user report callback: a global `function report(rec)` in
-        // mana.lua.  No explicit registration API - presence of the function
-        // is enough.  Installed before the rule runs so build-time reports
-        // are also routed through it.
+        // the user config.  No explicit registration API - presence of the
+        // function is enough.  Installed before the rule runs so build-time
+        // reports are also routed through it.
         self.bindReportCallback();
 
         _ = self.vm.getGlobal("build");
@@ -495,6 +504,26 @@ const Script = struct {
             report.err(error.BuildContextLuaError, "Lua error inside user config", .{ .message = msg });
         };
         self.vm.pop(BUILD_INSTANCE_LEN);
+    }
+
+    // Execute a plain Lua configuration string in the current VM.
+    fn loadLuaConfig(self: *@This(), source: [:0]const u8) void {
+        const TOP_OF_STACK = -1;
+        self.vm.doString(source) catch |err| {
+            var msg: [:0]const u8 = "Unknown error";
+            var lua_err: ?*report.LuaError = null;
+            if (self.vm.getTop() > 0) {
+                if (self.vm.typeOf(TOP_OF_STACK) == .userdata) {
+                    lua_err = self.vm.toUserdata(report.LuaError, TOP_OF_STACK) catch null;
+                } else msg = self.vm.toString(TOP_OF_STACK) catch msg;
+            }
+            self.vm.pop(1);
+            if (lua_err) |l| l.raise();
+            switch (err) {
+                error.LuaSyntax, error.LuaRuntime => report.err(error.BuildContextLuaDoString, "Occured when running the build script", .{ .script = source, .msg = msg, .err = @errorName(err) }),
+                else => report.fatal(err, "Occured when running the build script", .{ .script = source, .msg = msg }),
+            }
+        };
     }
 
     // Run context: swap the mana.build / mana.run API surface so that

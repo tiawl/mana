@@ -56,12 +56,13 @@ mana [options] rule [rule-arguments]
 
 Current options (see also `mana -h`):
 
-| Flag            | Meaning                  |
-|-----------------|--------------------------|
-| `-h`, `--help`  | Print help and exit     |
+| Flag | Meaning |
+|------|---------|
+| `-h`, `--help` | Print help and exit |
 | `-V`, `--version` | Print version and exit |
+| `-f`, `--file PATH` | Use `PATH` as the configuration file |
 
-There is currently **no** flag to select a different configuration file or to change the log level. The configuration file is always read from the current working directory and must be named `mana.lua` (Teal support is planned but not yet wired into the loader).
+There is currently **no** flag to change the log level. Without `-f`, the configuration file is read from the current working directory and must be named `mana.lua`.
 
 Rule arguments (anything after the rule name) are pushed into the global `arg` table available in the build context.
 
@@ -69,12 +70,7 @@ Rule arguments (anything after the rule name) are pushed into the global `arg` t
 
 ## 3. Configuration
 
-mana accepts two configuration languages:
-
-- **Lua** - maximum flexibility, concise, dynamic.
-- **Teal** - static typing, better readability for larger or shared code bases (support is planned; currently the loader expects a Lua file).
-
-If you prioritise writing speed and experimentation, choose Lua. If you prioritise long-term readability and catch errors early, choose Teal once the loader supports it.
+mana accepts Lua 5.5.
 
 The entry point is a set of functions named `build:<rule>`. The rule given on the command line selects which `build:` function is executed first. From that function you declare the whole task graph.
 
@@ -585,10 +581,6 @@ Because tasks run concurrently, any resource obtained from C (file descriptors, 
 
 Prefer returning values through the `outputs` table. When a true shared mutable cell is unavoidable, create a mutex in the build context and bracket every access.
 
-### Teal configurations
-
-Teal support is planned. Keep the same `build:` / `run:` naming convention. Once the loader is wired, the extra static checks will catch many of the classic "wrong type passed to FFI" mistakes early. At the present commit the loader only reads `mana.lua`.
-
 ---
 
 ## 10. Reference
@@ -750,9 +742,7 @@ Selected `mana.ffi.*` functions:
 
 ## 11. Known limitations (0.1.0 alpha)
 
-- No `--file` / `-f` option; configuration is always `./mana.lua`.
 - No CLI flag to set the log level.
-- Teal loader not yet implemented.
 - Variadic callbacks remain unsupported.
 - First-class `va_list` is supported as an opaque ABI object; `va_arg` helpers are not yet provided.
 - The project is Linux-only.

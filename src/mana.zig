@@ -49,7 +49,9 @@ pub fn main(init: std.process.Init.Minimal) void {
     script.init(gpa, io, &init.environ, pool_size);
     defer script.deinit();
 
-    script.build(options.rule, options.args.items);
+    const config: script.ConfigSelection = .{ .path = options.file };
+
+    script.build(options.rule, options.args.items, config);
     // Aggregated exit code from the task graph.  `report.exit` is the single
     // termination point so a future Lua report callback can intercept it.
     report.exit(script.run());

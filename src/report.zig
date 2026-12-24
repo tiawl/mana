@@ -16,6 +16,10 @@ const Color = enum {
     red,
     orange,
     yellow,
+    green,
+    cyan,
+    blue,
+    purple,
     pink,
 
     fn esc(self: @This()) []const u8 {
@@ -23,6 +27,10 @@ const Color = enum {
             .red => "\x1b[38;5;196m",
             .orange => "\x1b[38;5;208m",
             .yellow => "\x1b[38;5;226m",
+            .green => "\x1b[38;5;46m",
+            .cyan => "\x1b[38;5;51m",
+            .blue => "\x1b[38;5;33m",
+            .purple => "\x1b[38;5;93m",
             .pink => "\x1b[38;5;201m",
         };
     }
@@ -68,19 +76,35 @@ fn init(writer: *std.Io.Writer) struct { std.zon.Serializer, std.Io.Terminal } {
     };
 }
 
-fn Debug(comptime Details: type) type {
+fn NonError(comptime Details: type, comptime color: Color, comptime name: [:0]const u8) type {
     return struct {
         details: Details,
 
         pub fn format(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
             var serializer, var term = init(writer);
-            writer.writeAll(Color.pink.esc()) catch return error.WriteFailed;
+            writer.writeAll(color.esc()) catch return error.WriteFailed;
             var outer = try serializer.beginStruct(.{});
-            try outer.field("debug", self.details, .{});
+            try outer.field(name, self.details, .{});
             try outer.end();
             term.setColor(.reset) catch return error.WriteFailed;
         }
     };
+}
+
+fn Info(comptime Details: type) type {
+    return NonError(Details, Color.green, "info");
+}
+
+fn Note(comptime Details: type) type {
+    return NonError(Details, Color.cyan, "note");
+}
+
+fn Debug(comptime Details: type) type {
+    return NonError(Details, Color.blue, "debug");
+}
+
+fn Verbose(comptime Details: type) type {
+    return NonError(Details, Color.purple, "verbose");
 }
 
 // Build a colourised, ZON-formatted log record type for a given severity.
@@ -119,12 +143,8 @@ const Fatal = LevelMessage("fatal", .orange, "Please open an issue here: https:/
 // Non-terminating printers.  warn/debug return to the caller; the noreturn
 // wrappers err() / fatal() below print and then exit.
 pub const Logger = struct {
-    pub fn debug(details: anytype) void {
-        std.debug.print("{f}\n", .{Debug(@TypeOf(details)){ .details = details }});
-    }
-
-    pub fn warn(e: anyerror, message: []const u8, details: anytype) void {
-        std.debug.print("{f}\n", .{Warning(@TypeOf(details)){
+    pub fn err(e: anyerror, message: []const u8, details: anytype) void {
+        std.debug.print("{f}\n", .{Error(@TypeOf(details)){
             .id = e,
             .message = message,
             .details = details,
@@ -139,12 +159,28 @@ pub const Logger = struct {
         }});
     }
 
-    pub fn err(e: anyerror, message: []const u8, details: anytype) void {
-        std.debug.print("{f}\n", .{Error(@TypeOf(details)){
+    pub fn warn(e: anyerror, message: []const u8, details: anytype) void {
+        std.debug.print("{f}\n", .{Warning(@TypeOf(details)){
             .id = e,
             .message = message,
             .details = details,
         }});
+    }
+
+    pub fn info(details: anytype) void {
+        std.debug.print("{f}\n", .{Info(@TypeOf(details)){ .details = details }});
+    }
+
+    pub fn note(details: anytype) void {
+        std.debug.print("{f}\n", .{Note(@TypeOf(details)){ .details = details }});
+    }
+
+    pub fn debug(details: anytype) void {
+        std.debug.print("{f}\n", .{Debug(@TypeOf(details)){ .details = details }});
+    }
+
+    pub fn verbose(details: anytype) void {
+        std.debug.print("{f}\n", .{Verbose(@TypeOf(details)){ .details = details }});
     }
 };
 
@@ -281,18 +317,32 @@ pub fn severe(id: anyerror, comptime message: []const u8, details: anytype) void
     if (!action.skipPrint()) Logger.fatal(id, message, details);
 }
 
-// Warning-level record.
 pub fn warn(id: anyerror, comptime message: []const u8, details: anytype) void {
     const action = dispatchTyped("warning", id, message, details);
     if (!action.skipPrint()) Logger.warn(id, message, details);
 }
 
-// Debug-level record.
-pub fn debug(details: anytype) void {
+fn nonError(comptime fn_name: [:0]const u8, details: anytype) void {
     const details_str = formatDetails(details);
     defer freeDetails(details_str);
-    const action = dispatchReport("debug", "", "", details_str, null);
-    if (!action.skipPrint()) Logger.debug(details);
+    const action = dispatchReport(fn_name, "", "", details_str, null);
+    if (!action.skipPrint()) @field(Logger, fn_name)(details);
+}
+
+pub fn info(details: anytype) void {
+    nonError("info", details);
+}
+
+pub fn note(details: anytype) void {
+    nonError("note", details);
+}
+
+pub fn debug(details: anytype) void {
+    nonError("debug", details);
+}
+
+pub fn verbose(details: anytype) void {
+    nonError("verbose", details);
 }
 
 // Reproducible error: print and exit with code 1, unless the user callback
