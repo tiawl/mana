@@ -1,9 +1,7 @@
-//! Command-line option parser for the mana binary.
+//! Command-line options for the mana binary.
 //!
-//! Recognises the short and long flags defined by the `Options` enum,
-//! populates an arena-allocated structure, and prints help / version text
-//! when requested.  The resulting options are consumed by the entry point
-//! to select the rule and pass arguments into the build context.
+//! Instantiate with `Cli.init`, parse argv, then read fields.
+//! Recognises short/long flags, populates arena-allocated paths, and prints help/version.
 
 const std = @import("std");
 const build = @import("build");
@@ -50,7 +48,7 @@ const Options = @Enum(
     u8,
     .exhaustive,
     @typeInfo(OptionsWith1Param).@"enum".field_names ++ @typeInfo(OptionsWithoutParam).@"enum".field_names,
-    enumConcatenatedBackingInt(OptionsWith1Param) ++ enumConcatenatedBackingInt(OptionsWithoutParam),
+    enumConcatenatedBackingInt(OptionsWith1Param) ++ enumConcatenatedBackingInt(OptionsWithoutParam)
 );
 
 const OptionsWith1Param = enum(u8) {
@@ -119,6 +117,7 @@ const ArgIterator = struct {
         self.append("{s}", .{arg[0..2]}) catch |err| switch (err) {
             error.OutOfMemory => report.fatal(err, "Occured when splitting contracted short option without paramater and appending the first part", .{ .arg = arg }),
         };
+
         self.append("-{s}", .{arg[2..]}) catch |err| switch (err) {
             error.OutOfMemory => report.fatal(err, "Out of memory when splitting contracted short option without paramater and appending the second part", .{ .arg = arg }),
         };
@@ -143,6 +142,7 @@ const ArgIterator = struct {
         self.append("{s}", .{arg[0..2]}) catch |err| switch (err) {
             error.OutOfMemory => report.fatal(err, "Occured when splitting contracted short option with 1 paramater and appending the first part", .{ .arg = arg }),
         };
+
         self.append("{s}", .{arg[2..]}) catch |err| switch (err) {
             error.OutOfMemory => report.fatal(err, "Occured when splitting contracted short option without paramater and appending the second part", .{ .arg = arg }),
         };
@@ -168,6 +168,7 @@ const ArgIterator = struct {
         self.append("{s}", .{arg[0..equal_index.?]}) catch |err| switch (err) {
             error.OutOfMemory => report.fatal(err, "Occured when splitting equal long option with 1 paramater and appending the first part", .{ .arg = arg }),
         };
+
         if (arg[equal_index.? + 1 ..].len > 0) self.append("{s}", .{arg[equal_index.? + 1 ..]}) catch |err| switch (err) {
             error.OutOfMemory => report.fatal(err, "Occured when splitting equal long option with 1 paramater and appending the second part", .{ .arg = arg }),
         };
@@ -196,112 +197,112 @@ const ArgIterator = struct {
     }
 };
 
-pub const OptionsParser = struct {
-    arena: std.heap.ArenaAllocator,
-    gpa: std.mem.Allocator,
-    help: bool,
-    version: bool,
-    // Explicit config path from `-f` / `--file`.
-    file: ?[:0]const u8,
-    rule: [:0]const u8,
-    rule_caught: bool,
-    args: std.ArrayList([]const u8),
+const Cli = @This();
 
-    pub fn init(gpa: std.mem.Allocator) @This() {
-        return .{
-            .arena = .init(std.heap.page_allocator),
-            .gpa = gpa,
-            .help = false,
-            .version = false,
-            .file = null,
-            .rule = "",
-            .rule_caught = false,
-            .args = .empty,
-        };
-    }
+arena: std.heap.ArenaAllocator,
+gpa: std.mem.Allocator,
+help: bool,
+version: bool,
+// Explicit config path from `-f` / `--file`.
+file: ?[:0]const u8,
+rule: [:0]const u8,
+rule_caught: bool,
+args: std.ArrayList([]const u8),
 
-    pub fn deinit(self: *@This()) void {
-        if (self.rule.len > 0) self.gpa.free(self.rule);
-        if (self.file) |p| self.gpa.free(p);
-        for (0..self.args.items.len) |i| self.gpa.free(self.args.items[i]);
-        self.args.deinit(self.gpa);
-        self.arena.deinit();
-    }
+pub fn init(gpa: std.mem.Allocator) @This() {
+    return .{
+        .arena = .init(std.heap.page_allocator),
+        .gpa = gpa,
+        .help = false,
+        .version = false,
+        .file = null,
+        .rule = "",
+        .rule_caught = false,
+        .args = .empty,
+    };
+}
 
-    fn needHelp(self: *@This()) void {
-        self.help = true;
-    }
+pub fn deinit(self: *@This()) void {
+    if (self.rule.len > 0) self.gpa.free(self.rule);
+    if (self.file) |p| self.gpa.free(p);
+    for (0..self.args.items.len) |i| self.gpa.free(self.args.items[i]);
+    self.args.deinit(self.gpa);
+    self.arena.deinit();
+}
 
-    fn needVersion(self: *@This()) void {
-        self.version = true;
-    }
+fn needHelp(self: *@This()) void {
+    self.help = true;
+}
 
-    fn takeParam(self: *@This(), it: *ArgIterator, comptime opt: Options) [:0]const u8 {
-        const path_z = it.next() orelse report.err(error.MissingOptionArgument, "Option requires a path argument", .{ .option = long(opt) });
-        return self.gpa.dupeSentinel(u8, std.mem.span(path_z.ptr), 0) catch |err| report.fatal(err, "Occured when duping option path argument", .{ .option = long(opt), .path = path_z });
-    }
+fn needVersion(self: *@This()) void {
+    self.version = true;
+}
 
-    pub fn parse(self: *@This(), init_args: *const std.process.Args) void {
-        const args = init_args.toSlice(self.arena.allocator()) catch |err| switch (err) {
-            error.OutOfMemory, error.Unexpected => report.fatal(err, "Occured when allocating a slice for arguments", .{}),
-        };
+fn takeParam(self: *@This(), it: *ArgIterator, comptime opt: Options) [:0]const u8 {
+    const path_z = it.next() orelse report.err(error.MissingOptionArgument, "Option requires a path argument", .{ .option = long(opt) });
+    return self.gpa.dupeSentinel(u8, std.mem.span(path_z.ptr), 0) catch |err| report.fatal(err, "Occured when duping option path argument", .{ .option = long(opt), .path = path_z });
+}
 
-        var it = ArgIterator.init(self.gpa, args);
-        defer it.deinit();
+pub fn parse(self: *@This(), init_args: *const std.process.Args) void {
+    const args = init_args.toSlice(self.arena.allocator()) catch |err| switch (err) {
+        error.OutOfMemory, error.Unexpected => report.fatal(err, "Occured when allocating a slice for arguments", .{}),
+    };
 
-        _ = it.next();
-        while (it.next()) |arg_z| {
-            const arg = std.mem.span(arg_z.ptr);
+    var it = ArgIterator.init(self.gpa, args);
+    defer it.deinit();
 
-            if (self.rule.len == 0) {
-                if (isUsed(.help, arg_z)) {
-                    self.needHelp();
-                    continue;
-                } else if (isUsed(.version, arg_z)) {
-                    self.needVersion();
-                    continue;
-                } else if (isUsed(.file, arg_z)) {
-                    if (self.file) |old| self.gpa.free(old);
-                    self.file = self.takeParam(&it, .file);
-                    continue;
-                }
-            }
+    _ = it.next();
+    while (it.next()) |arg_z| {
+        const arg = std.mem.span(arg_z.ptr);
 
-            if (self.help or self.version) continue;
-
-            if (!self.rule_caught) {
-                self.rule = self.gpa.dupeSentinel(u8, arg, 0) catch |err| report.fatal(err, "Occured when duping rule name", .{ .arg = arg });
-                self.rule_caught = true;
+        if (self.rule.len == 0) {
+            if (isUsed(.help, arg_z)) {
+                self.needHelp();
+                continue;
+            } else if (isUsed(.version, arg_z)) {
+                self.needVersion();
+                continue;
+            } else if (isUsed(.file, arg_z)) {
+                if (self.file) |old| self.gpa.free(old);
+                self.file = self.takeParam(&it, .file);
                 continue;
             }
-            self.args.append(self.gpa, self.gpa.dupe(u8, arg) catch |err| report.fatal(err, "Occured when duping rule argument", .{ .arg = arg })) catch |err| report.fatal(err, "Occured when appending rule argument", .{ .arg = arg, .args_len = self.args.items.len });
         }
-    }
 
-    pub fn printVersion(self: @This()) void {
-        _ = self;
-        std.debug.print("{s} {s}\n", .{ build.name, build.version });
-    }
+        if (self.help or self.version) continue;
 
-    pub fn printHelp(self: @This()) void {
-        _ = self;
-        comptime var max: usize = 0;
-        std.debug.print(
-            \\{s}
-            \\
-            \\Usage:
-            \\    {s} [options] rule [rule-arguments]
-            \\
-            \\Options:
-            \\
-        , .{ build.description, build.name });
-        inline for (std.enums.values(Options)) |opt| max = @max(@tagName(opt).len + 1 + comptime param(opt).len, max);
-        inline for (std.enums.values(Options)) |opt| {
-            const nb_spaces = max - @tagName(opt).len - 1 - comptime param(opt).len;
-            const spaces: [nb_spaces]u8 = @splat(' ');
-            std.debug.print("    -{c}, -{s} {s}{s}   {s}\n", .{
-                @backingInt(opt), @tagName(opt), param(opt), spaces, desc(opt),
-            });
+        if (!self.rule_caught) {
+            self.rule = self.gpa.dupeSentinel(u8, arg, 0) catch |err| report.fatal(err, "Occured when duping rule name", .{ .arg = arg });
+            self.rule_caught = true;
+            continue;
         }
+        self.args.append(self.gpa, self.gpa.dupe(u8, arg) catch |err| report.fatal(err, "Occured when duping rule argument", .{ .arg = arg })) catch |err| report.fatal(err, "Occured when appending rule argument", .{ .arg = arg, .args_len = self.args.items.len });
     }
-};
+}
+
+pub fn printVersion(self: @This()) void {
+    _ = self;
+    std.debug.print("{s} {s}\n", .{ build.name, build.version });
+}
+
+pub fn printHelp(self: @This()) void {
+    _ = self;
+    comptime var max: usize = 0;
+    std.debug.print(
+        \\{s}
+        \\
+        \\Usage:
+        \\    {s} [options] rule [rule-arguments]
+        \\
+        \\Options:
+        \\
+    , .{ build.description, build.name });
+    inline for (std.enums.values(Options)) |opt| max = @max(@tagName(opt).len + 1 + comptime param(opt).len, max);
+    inline for (std.enums.values(Options)) |opt| {
+        const nb_spaces = max - @tagName(opt).len - 1 - comptime param(opt).len;
+        const spaces: [nb_spaces]u8 = @splat(' ');
+        std.debug.print("    -{c}, -{s} {s}{s}   {s}\n", .{
+            @backingInt(opt), @tagName(opt), param(opt), spaces, desc(opt),
+        });
+    }
+}

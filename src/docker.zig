@@ -95,50 +95,7 @@ inline fn toHeaderCase(snake_case_str: []u8) void {
 // DockerClient.init parses it (accepting both full URIs and bare paths) and
 // replaces this with either a unix or tcp host. `name` is owned by `gpa`
 // when non-null; the default static path does not need freeing.
-const Host = struct {
-    const DEFAULT_SCHEME: Scheme = .unix;
-    const DEFAULT_UNIX_HOST = "/var/run/docker.sock";
-    const DEFAULT_TCP_PORT = 2375;
-
-    const Scheme = enum {
-        unix,
-        tcp,
-    };
-
-    const default: @This() = .{
-        .gpa = null,
-        .scheme = DEFAULT_SCHEME,
-        .name = DEFAULT_UNIX_HOST,
-        .port = 0,
-    };
-
-    gpa: ?std.mem.Allocator,
-    scheme: Scheme,
-    name: []const u8,
-    port: u16,
-
-    fn unix(gpa: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error!@This() {
-        return .{
-            .gpa = gpa,
-            .scheme = .unix,
-            .name = try gpa.dupe(u8, path),
-            .port = 0,
-        };
-    }
-
-    fn tcp(gpa: std.mem.Allocator, hostname: []const u8, port: ?u16) std.mem.Allocator.Error!@This() {
-        return .{
-            .gpa = gpa,
-            .scheme = .tcp,
-            .name = try gpa.dupe(u8, hostname),
-            .port = port orelse DEFAULT_TCP_PORT,
-        };
-    }
-
-    fn deinit(self: *@This()) void {
-        if (self.gpa) |gpa| gpa.free(self.name);
-    }
-};
+const DockerHost = @import("DockerHost.zig");
 
 var singleton: DockerClient = undefined;
 
@@ -192,7 +149,7 @@ const DockerClient = struct {
     arena: std.heap.ArenaAllocator,
     gpa: std.mem.Allocator,
     http_client: std.http.Client,
-    host: Host,
+    host: DockerHost,
     verbose: bool,
     // Idle Plain connections eligible for reuse.  Guarded by idle_mutex.
     max_idle_connections: usize,
@@ -226,7 +183,7 @@ const DockerClient = struct {
 
             var prefixed_uri: []const u8 = undefined;
             const uri = std.Uri.parse(trimmed_host) catch blk: {
-                prefixed_uri = self.arena.allocator().print("{s}://{s}", .{ @tagName(Host.DEFAULT_SCHEME), trimmed_host }) catch {
+                prefixed_uri = self.arena.allocator().print("{s}://{s}", .{ @tagName(DockerHost.DEFAULT_SCHEME), trimmed_host }) catch {
                     report.warn(error.OutOfMemory, "Out of memory when allocating prefix for DOCKER_HOST. Using default host.", .{});
                     return;
                 };
@@ -252,19 +209,19 @@ const DockerClient = struct {
                 }
             }
 
-            if (std.meta.stringToEnum(Host.Scheme, uri.scheme)) |scheme| {
+            if (std.meta.stringToEnum(DockerHost.Scheme, uri.scheme)) |scheme| {
                 switch (scheme) {
                     .unix => {
                         checkUnixSocket(self.http_client.io, uri_path) catch {
                             report.warn(error.UnexpectedDockerHost, "DOCKER_HOST uri path doesn't exist or isn't a unix socket. Using default host.", .{});
                             return;
                         };
-                        self.host = Host.unix(gpa, uri_path) catch {
+                        self.host = DockerHost.unix(gpa, uri_path) catch {
                             report.warn(error.OutOfMemory, "Out of memory when duping unix socket path for DOCKER_HOST. Using default host.", .{});
                             return;
                         };
                     },
-                    .tcp => self.host = Host.tcp(gpa, uri_host.bytes, uri.port) catch {
+                    .tcp => self.host = DockerHost.tcp(gpa, uri_host.bytes, uri.port) catch {
                         report.warn(error.OutOfMemory, "Out of memory when duping tcp host name for DOCKER_HOST. Using default host.", .{});
                         return;
                     },
@@ -391,7 +348,7 @@ const DockerClient = struct {
             .method = req.method,
             .path = req.uri.path.percent_encoded,
             .version = req.version,
-            .host = req.uri.host.?.percent_encoded,
+            .host = req.uri.host.?.percent_encoded
         });
         const info = @typeInfo(@TypeOf(req.headers)).@"struct";
         inline for (0..info.field_names.len) |i| {
@@ -404,7 +361,7 @@ const DockerClient = struct {
                         report.debug(.{
                             .scope = .request,
                             .key = &header_case_field_name,
-                            .value = overriden,
+                            .value = overriden
                         });
                     },
                     else => {},
@@ -414,12 +371,13 @@ const DockerClient = struct {
         for (req.extra_headers) |header| report.debug(.{
             .scope = .request,
             .key = &header.name,
-            .value = header.value,
+            .value = header.value
         });
+
         for (req.privileged_headers) |header| report.debug(.{
             .scope = .request,
             .key = &header.name,
-            .value = header.value,
+            .value = header.value
         });
     }
 
@@ -429,12 +387,13 @@ const DockerClient = struct {
         report.debug(.{
             .scope = .response,
             .code = @backingInt(http_response.head.status),
-            .status = @tagName(http_response.head.status),
+            .status = @tagName(http_response.head.status)
         });
+
         while (http_response_it.next()) |header| report.debug(.{
             .scope = .response,
             .key = &header.name,
-            .value = header.value,
+            .value = header.value
         });
     }
 
@@ -695,15 +654,21 @@ const DockerClient = struct {
             parameters = .{ .null = {} }; // ownership moved into new_req_body
         }
 
-        // Request-local arena for BuildKit protobuf decode (process() only
-        // logs; nothing is retained past sendInner).  Avoids racing the
-        // process-wide arena under concurrent builds.
+        // Request-local arena for BuildKit protobuf decode.  Avoids racing
+        // the process-wide arena under concurrent builds.  Progress is
+        // reported via the report API (user-overridable from Lua).
         var build_arena_instance: std.heap.ArenaAllocator = .init(self.gpa);
         defer build_arena_instance.deinit();
 
         var build_impl: Response.Impl.Buildkit = .{
             .arena_allocator = build_arena_instance.allocator(),
+            .gpa = self.gpa,
+            .steps = .empty,
+            .started_announced = .empty,
+            .completed_announced = .empty,
+            .status_announced = .empty,
         };
+        defer build_impl.deinitMaps();
         const response = build_impl.response(&archive_buf);
         return self.sendInner(&response, &new_req_body);
     }
@@ -713,8 +678,9 @@ const DockerClient = struct {
 // response chunk is accumulated.
 //
 // REST: append every chunk to an output array.
-// BuildKit: decode base64 protobuf status messages, surface
-//           vertex/status/log/warning events, and fail on build errors.
+// BuildKit: decode base64 protobuf status messages, report structured
+//           progress through the report API (overridable from Lua via the
+//           global `report` callback), and fail on build errors.
 const Response = struct {
     const Interface = struct {
         const VTable = struct {
@@ -768,13 +734,186 @@ const Response = struct {
             }
         };
 
+        // BuildKit progress processor.
+        //
+        // Reports structured progress through the report API so the user can
+        // override presentation with a global Lua `report(rec)` callback.
+        // Does **not** write to stderr directly and does **not** append
+        // progress events to task.output.
+        //
+        // report.note details (level "note") carry:
+        //   kind = "vertex" | "status" | "log" | "image_id"
+        //   step = <stable u32>
+        //   phase = "start" | "done"          (vertex/status)
+        //   name / digest / id / data / ...   (kind-specific)
+        //   duration_ms                       (when both timestamps present)
+        //   cached                            (vertex)
+        //   stream                            (log)
+        //
+        // Warnings use report.warn; vertex errors use report.Logger.err.
         const Buildkit = struct {
             arena_allocator: std.mem.Allocator,
+            gpa: std.mem.Allocator,
             b64_buffer: [1024]u8 = undefined,
             proto_reader: std.Io.Reader = undefined,
             status_resp: buildkit.StatusResponse = undefined,
 
+            next_step: u32 = 0,
+            // digest (or synthetic key) -> stable step number
+            steps: std.StringHashMapUnmanaged(u32) = .empty,
+            started_announced: std.StringHashMapUnmanaged(void) = .empty,
+            completed_announced: std.StringHashMapUnmanaged(void) = .empty,
+            status_announced: std.StringHashMapUnmanaged(void) = .empty,
+
+            fn deinitMaps(self: *@This()) void {
+                self.steps.deinit(self.gpa);
+                self.started_announced.deinit(self.gpa);
+                self.completed_announced.deinit(self.gpa);
+                self.status_announced.deinit(self.gpa);
+            }
+
+            // Stable step number for a vertex digest (or any stable key).
+            fn stepFor(self: *@This(), key: []const u8) !u32 {
+                const gop = try self.steps.getOrPut(self.gpa, key);
+                if (!gop.found_existing) {
+                    self.next_step += 1;
+                    gop.value_ptr.* = self.next_step;
+                    // Keys come from the request-local arena (protobuf decode);
+                    // the map only borrows them for the duration of sendBuildkit.
+                    gop.key_ptr.* = key;
+                }
+                return gop.value_ptr.*;
+            }
+
+            // Convert optional protobuf timestamps to a duration in ms.
+            fn durationMs(started: anytype, completed: anytype) ?i64 {
+                if (started == null or completed == null) return null;
+                const s = started.?;
+                const c = completed.?;
+                const s_ms: i64 = s.seconds * 1000 + @divTrunc(@as(i64, s.nanos), 1_000_000);
+                const c_ms: i64 = c.seconds * 1000 + @divTrunc(@as(i64, c.nanos), 1_000_000);
+                return c_ms - s_ms;
+            }
+
+            fn emitVertexStart(self: *@This(), step: u32, name: []const u8, digest: []const u8, cached: bool) void {
+                _ = self;
+                report.note(.{ .kind = "vertex", .step = step, .name = name, .digest = digest, .phase = "start", .cached = cached });
+            }
+
+            fn emitVertexDone(self: *@This(), step: u32, name: []const u8, digest: []const u8, cached: bool, duration_ms: ?i64) void {
+                _ = self;
+                if (duration_ms) |ms| {
+                    report.note(.{ .kind = "vertex", .step = step, .name = name, .digest = digest, .phase = "done", .cached = cached, .duration_ms = ms });
+                } else {
+                    report.note(.{ .kind = "vertex", .step = step, .name = name, .digest = digest, .phase = "done", .cached = cached });
+                }
+            }
+
+            fn emitStatus(self: *@This(), step: u32, status_id: []const u8, name: []const u8, vertex: []const u8, phase: []const u8, duration_ms: ?i64) void {
+                _ = self;
+                if (duration_ms) |ms| {
+                    report.note(.{ .kind = "status", .step = step, .id = status_id, .name = name, .vertex = vertex, .phase = phase, .duration_ms = ms });
+                } else {
+                    report.note(.{ .kind = "status", .step = step, .id = status_id, .name = name, .vertex = vertex, .phase = phase });
+                }
+            }
+
+            fn emitLog(self: *@This(), step: u32, vertex: []const u8, stream: i64, data: []const u8) void {
+                _ = self;
+                report.note(.{ .kind = "log", .step = step, .vertex = vertex, .stream = stream, .data = data });
+            }
+
+            fn emitWarning(self: *@This(), vertex: []const u8, short: []const u8) void {
+                _ = self;
+                report.warn(error.BuildkitFailure, "", .{ .kind = "warning", .vertex = vertex, .short = short });
+            }
+
+            fn emitImageId(self: *@This(), step: u32, image_id: []const u8) void {
+                _ = self;
+                report.note(.{ .kind = "image_id", .step = step, .id = image_id });
+            }
+
+            fn processVertexes(self: *@This()) Interface.ProcessError!void {
+                for (self.status_resp.vertexes.items) |v| {
+                    const name = trim(v.name);
+                    const digest = trim(v.digest);
+                    const key = if (digest.len > 0) digest else name;
+
+                    if (v.@"error".len > 0) {
+                        const e = error.BuildkitFailure;
+                        report.Logger.err(e, trim(v.@"error"), .{});
+                        return e;
+                    }
+
+                    const step = try self.stepFor(key);
+
+                    if (v.started != null) {
+                        const gop = try self.started_announced.getOrPut(self.gpa, key);
+                        if (!gop.found_existing) {
+                            gop.key_ptr.* = key;
+                            self.emitVertexStart(step, name, digest, v.cached);
+                        }
+                    }
+
+                    if (v.started != null and v.completed != null) {
+                        const gop = try self.completed_announced.getOrPut(self.gpa, key);
+                        if (!gop.found_existing) {
+                            gop.key_ptr.* = key;
+                            self.emitVertexDone(step, name, digest, v.cached, durationMs(v.started, v.completed));
+                        }
+                    }
+                }
+            }
+
+            fn processStatuses(self: *@This()) Interface.ProcessError!void {
+                for (self.status_resp.statuses.items) |s| {
+                    const status_id = trim(s.ID);
+                    const name = trim(s.name);
+                    const vertex = trim(s.vertex);
+                    // Prefer the vertex step when we know it; otherwise allocate by status ID.
+                    const key = if (vertex.len > 0) vertex else status_id;
+                    const step = try self.stepFor(key);
+
+                    if (s.started != null) {
+                        const announce_key = status_id;
+                        const gop = try self.status_announced.getOrPut(self.gpa, announce_key);
+                        if (!gop.found_existing) {
+                            gop.key_ptr.* = announce_key;
+                            self.emitStatus(step, status_id, name, vertex, "start", null);
+                        }
+                    }
+
+                    if (s.started != null and s.completed != null) {
+                        const done_key = try std.fmt.allocPrint(self.arena_allocator, "{s}\x00done", .{status_id});
+                        const gop = try self.status_announced.getOrPut(self.gpa, done_key);
+                        if (!gop.found_existing) {
+                            gop.key_ptr.* = done_key;
+                            self.emitStatus(step, status_id, name, vertex, "done", durationMs(s.started, s.completed));
+                        }
+                    }
+                }
+            }
+
+            fn processLogs(self: *@This()) Interface.ProcessError!void {
+                for (self.status_resp.logs.items) |l| {
+                    const vertex = trim(l.vertex);
+                    const data = trim(l.msg);
+                    if (data.len == 0) continue;
+                    const key = if (vertex.len > 0) vertex else "log";
+                    const step = try self.stepFor(key);
+                    self.emitLog(step, vertex, l.stream, data);
+                }
+            }
+
+            fn processWarnings(self: *@This()) Interface.ProcessError!void {
+                for (self.status_resp.warnings.items) |w| {
+                    self.emitWarning(trim(w.vertex), trim(w.short));
+                }
+            }
+
             fn process(ptr: *anyopaque, output: *std.json.Value, parsed: *const std.json.Value) Interface.ProcessError!void {
+                // BuildKit progress is reported via the report API only; the
+                // task output array is left empty (REST still populates it).
                 _ = output;
                 const self: *@This() = @ptrCast(@alignCast(ptr));
 
@@ -786,33 +925,27 @@ const Response = struct {
                         try std.base64.standard.Decoder.decode(decoded, b64_encoded);
                         self.proto_reader = .fixed(decoded);
                         self.status_resp = try buildkit.StatusResponse.decode(&self.proto_reader, self.arena_allocator);
-                        if (self.status_resp.vertexes.items.len > 0) {
-                            for (self.status_resp.vertexes.items) |v| {
-                                if (v.@"error".len > 0) {
-                                    const e = error.BuildkitFailure;
-                                    report.Logger.err(e, trim(v.@"error"), .{});
-                                    return e;
-                                } else if (v.started != null and v.completed != null) report.debug(.{ .buildkit_vertex = trim(v.name) });
-                            }
-                        } else if (self.status_resp.statuses.items.len > 0) {
-                            for (self.status_resp.statuses.items) |s| {
-                                if (s.started != null and s.completed != null) report.debug(.{ .buildkit_status = trim(s.ID) });
-                            }
-                        } else if (self.status_resp.logs.items.len > 0) {
-                            for (self.status_resp.logs.items) |l| report.debug(.{ .buildkit_log = trim(l.msg) });
-                        } else if (self.status_resp.warnings.items.len > 0) {
-                            for (self.status_resp.warnings.items) |w| report.warn(error.BuildkitFailure, "", .{ .buildkit_warning = trim(w.short) });
-                        } else unreachable;
+
+                        // A single StatusResponse may carry any mix of the four
+                        // repeated fields; process all that are present (not
+                        // mutually exclusive).
+                        if (self.status_resp.vertexes.items.len > 0) try self.processVertexes();
+                        if (self.status_resp.statuses.items.len > 0) try self.processStatuses();
+                        if (self.status_resp.logs.items.len > 0) try self.processLogs();
+                        if (self.status_resp.warnings.items.len > 0) try self.processWarnings();
                     } else if (std.mem.eql(u8, id, "moby.image.id")) {
                         const image_id = parsed.object.get("aux").?.object.get("ID").?.string;
-                        report.debug(.{ .image_id = image_id });
-                    } else unreachable;
+                        const step = try self.stepFor("moby.image.id");
+                        self.emitImageId(step, image_id);
+                    }
+                    // Unknown aux ids are ignored (forward-compatible).
                 } else if (parsed.object.contains("errorDetail")) {
                     const error_message = parsed.object.get("errorDetail").?.object.get("message").?.string;
                     const e = error.DockerBuildEndpointFailure;
                     report.Logger.err(e, error_message, .{});
                     return e;
-                } else unreachable;
+                }
+                // Other JSON lines (stream, status, ...) are ignored.
             }
 
             fn response(self: *@This(), w: *std.Io.Writer.Allocating) Response.Interface {

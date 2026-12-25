@@ -47,7 +47,7 @@ const Fixture = struct {
     reenter: bool = false,
 };
 
-fn mockCall(ctx: *report.Context, level: []const u8, id: []const u8, message: []const u8, details: []const u8, exit_code: ?u8) report.Action {
+fn mockCall(ctx: *report.Context, level: []const u8, id: []const u8, message: []const u8, details: *const std.json.Value, exit_code: ?u8) report.Action {
     _ = details;
     const fix: *Fixture = @ptrCast(@alignCast(ctx.userdata));
     if (fix.n_calls < fix.calls.len) {

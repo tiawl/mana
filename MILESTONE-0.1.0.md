@@ -7,7 +7,7 @@
     - improve current unit json tests
     - test the compatibility layer
 - main quest:
-  - docker-cli poc using Teal
+  - docker-cli poc
   - options:
     - add log level option + add more debug and informations + add report API for Lua
     - configure log level and jobs into config file

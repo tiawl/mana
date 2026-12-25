@@ -6,9 +6,9 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const script = @import("script");
+const lua = @import("lua");
 const report = @import("report");
-const opt = @import("opt.zig");
+const Cli = @import("Cli.zig");
 
 var safe_allocator_instance: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
 const use_safe_allocator = switch (builtin.mode) {
@@ -32,7 +32,7 @@ pub fn main(init: std.process.Init.Minimal) void {
     const pool_size = (std.Thread.getCpuCount() catch 0) + 1;
     threaded.setAsyncLimit(.limited(pool_size));
 
-    var options = opt.OptionsParser.init(gpa);
+    var options = Cli.init(gpa);
     defer options.deinit();
     options.parse(&init.args);
 
@@ -46,13 +46,13 @@ pub fn main(init: std.process.Init.Minimal) void {
         report.exit(.info);
     }
 
-    script.init(gpa, io, &init.environ, pool_size);
-    defer script.deinit();
+    lua.init(gpa, io, &init.environ, pool_size);
+    defer lua.deinit();
 
-    const config: script.ConfigSelection = .{ .path = options.file };
+    const config: lua.ConfigSelection = .{ .path = options.file };
 
-    script.build(options.rule, options.args.items, config);
+    lua.build(options.rule, options.args.items, config);
     // Aggregated exit code from the task graph.  `report.exit` is the single
-    // termination point so a future Lua report callback can intercept it.
-    report.exit(script.run());
+    // termination point; the user Lua `report` callback can intercept it.
+    report.exit(lua.run());
 }

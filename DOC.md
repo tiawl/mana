@@ -1,6 +1,6 @@
 # mana Documentation
 
-A Docker Engine scheduler written for Teal (and Lua) wizards.
+A Docker Engine scheduler written for Lua wizards.
 
 This document is the user-facing reference for mana. It explains how to write configurations, how the dual-context (build / run) model works, how tasks are scheduled, how logging behaves, and how the embedded FFI differs from the familiar LuaJIT FFI.
 
@@ -10,7 +10,7 @@ mana is still in active development (0.1.0 alpha). Expect breaking changes. API 
 
 ## 1. Introduction
 
-mana lets you describe Docker-related work (and arbitrary side work) as a directed acyclic graph of tasks written in Lua or Teal. The tool evaluates your script in two distinct phases:
+mana lets you describe Docker-related work (and arbitrary side work) as a directed acyclic graph of tasks written in Lua. The tool evaluates your script in two distinct phases:
 
 - **Build context** - declare tasks, their dependencies, mutexes and any static data.
 - **Run context** - the declared tasks execute concurrently; each runs in its own thread and its own Lua state.
@@ -165,15 +165,17 @@ If `mana.lua` defines a global `function report(rec) ... end`, every structured 
 
 | Field | Meaning |
 |-------|---------|
-| `level` | `"error"`, `"warning"`, `"fatal"`, `"debug"`, or `"exit"` |
-| `id` | error id string (e.g. `TaskGraphSummary`) |
+| `level` | `"error"`, `"warning"`, `"fatal"`, `"debug"`, `"note"`, `"info"`, `"verbose"`, or `"exit"` |
+| `id` | error id string (e.g. `TaskGraphSummary`); empty for non-error levels |
 | `message` | human-readable message |
-| `details` | stringified detail table (includes `failed_tasks` / `failed_error_ids` / `skipped_tasks` on the final summary) |
+| `details` | **Lua table** (or JSON null). |
 | `exit_code` | present only on the final `"exit"` record |
+
+When no `report` callback is installed, or when it returns `0`, mana prints the usual ZON record from the original Zig value (default logging is unchanged). The JSON conversion runs **only** when a callback is present.
 
 Integer return codes from `report`:
 
-- `0` / `nil` - default: mana prints the record; termination policy unchanged
+- `0` / `nil` - default: mana prints the ZON record; termination policy unchanged
 - `1` - handled: skip mana's printer; termination policy unchanged
 - `2` - claim_exit: skip printer **and** mana's process exit for this event (callback must call `os.exit` if the process should die)
 
@@ -273,6 +275,38 @@ BuildKit builds are declared the same way. The `context` argument is a path to a
 
 ```lua
 local build_base = mana.build.add_docker_buildkit_task("v1.56", "./dockerfiles/base", "base:latest", JSON_EMPTY_OBJECT)
+```
+
+While a BuildKit task runs, mana reports **structured progress** through the
+internal [report API](#5-logging) (level `note`, and `warning` for build
+warnings).
+
+Each progress record's `details` is a **Lua table** (when a `report` callback
+is installed) with a `kind` field:
+
+| `kind` | Fields | Meaning |
+|--------|--------|---------|
+| `vertex` | `step`, `name`, `digest`, `phase` (`"start"` \| `"done"`), `cached`, `duration_ms?` | A BuildKit vertex started or finished |
+| `status` | `step`, `id`, `name?`, `vertex?`, `phase`, `duration_ms?` | Sub-status under a vertex (e.g. writing image) |
+| `log` | `step`, `vertex?`, `stream`, `data` | `RUN` / vertex log chunk |
+| `warning` | `vertex?`, `short` | Build warning (level `warning`) |
+| `image_id` | `id`, `step` | Final image id (`sha256:...`) |
+
+Step numbers are stable per vertex digest (logs and statuses under the same vertex reuse the same step). Durations are derived from the protobuf `started` / `completed` timestamps when both are present.
+
+Override presentation with a global Lua callback (return `1` to suppress the default ZON printer):
+
+```lua
+function report(rec)
+    if rec.level == "note" and type(rec.details) == "table" then
+        local d = rec.details
+        if d.kind == "vertex" and d.phase == "done" then
+            io.stderr:write(string.format(" => %s  %.1fs\n", d.name, (d.duration_ms or 0) / 1000))
+            return 1
+        end
+    end
+    return 0 -- keep default ZON for everything else
+end
 ```
 
 Inside a custom task you can also issue Docker calls directly with the run-context helpers `mana.run.call_docker_rest` and `mana.run.call_docker_buildkit`. These perform the request immediately and return the decoded response (they do not declare a named task in the DAG):
@@ -519,7 +553,7 @@ Type strings are normalised before lookup and storage:
 
 - leading/trailing whitespace is stripped,
 - runs of whitespace between keywords collapse to a single space
-  (`unsigned  long` ->  `unsigned long`),
+  (`unsigned  long` -> `unsigned long`),
 - spaces adjacent to declarator punctuation are removed
   (`int *`, `int*`, and ` int  * ` all map to `int*`).
 

@@ -2,7 +2,7 @@
     .args = .{
         "getPlatform",
     },
-    .err = "ScriptIsDir",
+    .err = "LuaIsDir",
     .runs = .{
         .{},
         .{

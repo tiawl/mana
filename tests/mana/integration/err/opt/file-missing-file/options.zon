@@ -3,7 +3,7 @@
         "--file=does-not-exist.lua",
         "hello",
     },
-    .err = "ScriptMissing",
+    .err = "LuaMissing",
     .runs = .{
         .{},
     },

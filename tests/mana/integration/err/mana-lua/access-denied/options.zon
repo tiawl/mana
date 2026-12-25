@@ -2,7 +2,7 @@
     .args = .{
         "getPlatform",
     },
-    .err = "ScriptAccessDenied",
+    .err = "LuaAccessDenied",
     .runs = .{
         .{},
         .{

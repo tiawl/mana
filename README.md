@@ -1,6 +1,6 @@
 # mana
 
-A Docker Engine scheduler written for Teal wizards
+A Docker Engine scheduler written for Lua wizards
 
 ## Main principles
 
