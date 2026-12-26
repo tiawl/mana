@@ -178,19 +178,46 @@ function Container.run_task(name, body)
 end
 
 ----------------------------------------------------------------------
--- Logs / Top / Stats (basic)
+-- Logs / Top / Stats / Wait (basic)
 ----------------------------------------------------------------------
 
 --- Container logs (non-streaming collect)
 -- Endpoint: GET /containers/{id}/logs
 function Container.logs_task(id, opts)
-   local q = req.query({
+   local params = {
       stdout     = opts and opts.stdout ~= false, -- default true
       stderr     = opts and opts.stderr ~= false,
       timestamps = opts and opts.timestamps,
       tail       = opts and opts.tail,
-   })
+      follow     = opts and opts.follow,
+      since      = opts and opts.since,
+   }
+   -- Engine query key is "until" (reserved word in some languages)
+   if opts and opts["until"] then
+      params["until"] = opts["until"]
+   end
+   local q = req.query(params)
    return req.rest_task("/containers/" .. id .. "/logs" .. q, "GET", nil)
+end
+
+--- List processes running inside a container
+-- Endpoint: GET /containers/{id}/top
+function Container.top_task(id, ps_args)
+   local q = ps_args and ("?ps_args=" .. tostring(ps_args)) or ""
+   return req.rest_task("/containers/" .. id .. "/top" .. q, "GET", nil)
+end
+
+--- Wait until a container stops
+-- Endpoint: POST /containers/{id}/wait
+function Container.wait_task(id, condition)
+   local q = condition and ("?condition=" .. condition) or ""
+   return req.rest_task("/containers/" .. id .. "/wait" .. q, "POST", nil)
+end
+
+--- Update a container's configuration
+-- Endpoint: POST /containers/{id}/update
+function Container.update_task(id, body)
+   return req.rest_task("/containers/" .. id .. "/update", "POST", body)
 end
 
 return Container

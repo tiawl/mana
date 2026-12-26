@@ -66,7 +66,11 @@ function Format.containers(containers)
       if c.Ports then
          local p = {}
          for _, port in ipairs(c.Ports) do
-            table.insert(p, tostring(port.PublicPort or "") .. "->" .. tostring(port.PrivatePort or ""))
+            if port.PublicPort and port.PublicPort ~= 0 then
+               table.insert(p, tostring(port.PublicPort) .. "->" .. tostring(port.PrivatePort or ""))
+            elseif port.PrivatePort then
+               table.insert(p, tostring(port.PrivatePort) .. "/" .. tostring(port.Type or "tcp"))
+            end
          end
          ports = table.concat(p, ", ")
       end
@@ -101,6 +105,99 @@ function Format.images(images)
       table.insert(rows, {repo, tag, id, created, size})
    end
    return Format.table(headers, rows)
+end
+
+--- Network list (docker network ls)
+function Format.networks(nets)
+   local headers = {"NETWORK ID", "NAME", "DRIVER", "SCOPE"}
+   local rows = {}
+   for _, n in ipairs(nets or {}) do
+      local id = (n.Id or ""):sub(1, 12)
+      table.insert(rows, {id, n.Name or "", n.Driver or "", n.Scope or ""})
+   end
+   return Format.table(headers, rows)
+end
+
+--- Volume list (docker volume ls)
+-- Engine returns { Volumes = { ... }, Warnings = ... } or a bare array.
+function Format.volumes(vols)
+   local list = vols
+   if type(vols) == "table" and vols.Volumes then
+      list = vols.Volumes
+   end
+   local headers = {"DRIVER", "VOLUME NAME"}
+   local rows = {}
+   for _, v in ipairs(list or {}) do
+      table.insert(rows, {v.Driver or "", v.Name or ""})
+   end
+   return Format.table(headers, rows)
+end
+
+--- Image history (docker image history)
+function Format.history(layers)
+   local headers = {"IMAGE", "CREATED", "CREATED BY", "SIZE", "COMMENT"}
+   local rows = {}
+   for _, h in ipairs(layers or {}) do
+      local id = (h.Id or ""):gsub("^sha256:", ""):sub(1, 12)
+      local created = tostring(h.Created or "")
+      local by = tostring(h.CreatedBy or "")
+      if #by > 45 then by = by:sub(1, 42) .. "..." end
+      local size = tostring(h.Size or 0)
+      local comment = tostring(h.Comment or "")
+      table.insert(rows, {id, created, by, size, comment})
+   end
+   return Format.table(headers, rows)
+end
+
+--- Crude pretty-print of an inspect payload (subset of interesting fields).
+function Format.inspect_summary(kind, id, data)
+   local lines = {"Inspect " .. tostring(kind) .. " " .. tostring(id) .. ":"}
+   local function add(label, value)
+      if value ~= nil then
+         table.insert(lines, "  " .. label .. ": " .. tostring(value))
+      end
+   end
+   if type(data) ~= "table" then
+      table.insert(lines, "  (empty or non-table response)")
+      return table.concat(lines, "\n")
+   end
+   add("Id", data.Id or data.ID)
+   add("Name", data.Name)
+   if data.State and type(data.State) == "table" then
+      add("Status", data.State.Status)
+      add("Running", data.State.Running)
+      add("Pid", data.State.Pid)
+      add("ExitCode", data.State.ExitCode)
+   end
+   if data.Config and type(data.Config) == "table" then
+      add("Image", data.Config.Image)
+      if data.Config.Cmd then
+         local cmd = data.Config.Cmd
+         if type(cmd) == "table" then
+            add("Cmd", table.concat(cmd, " "))
+         else
+            add("Cmd", cmd)
+         end
+      end
+   end
+   if data.RepoTags then
+      if type(data.RepoTags) == "table" then
+         add("RepoTags", table.concat(data.RepoTags, ", "))
+      else
+         add("RepoTags", data.RepoTags)
+      end
+   end
+   add("Driver", data.Driver)
+   add("Scope", data.Scope)
+   add("Mountpoint", data.Mountpoint)
+   add("Created", data.Created)
+   return table.concat(lines, "\n")
+end
+
+--- Minimal JSON-ish dump for --format json style inspect.
+function Format.json_like(data)
+   local req = require("docker._request")
+   return req.json_encode(data or {})
 end
 
 return Format

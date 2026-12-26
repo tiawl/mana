@@ -275,6 +275,7 @@ pub fn build(builder: *std.Build) !void {
     try runPackageFfiTests(builder, test_step, pkg_exe);
     try runJsonModuleTests(builder, test_step, zlua_mod, json_mod);
     try runReportModuleTests(builder, test_step, report_mod);
+    try runDockerCliPocTests(builder, test_step, pkg_exe);
 }
 
 const TestEnvironment = struct {
@@ -461,4 +462,50 @@ fn runPackageFfiTests(builder: *std.Build, test_step: *std.Build.Step, pkg_exe: 
             else => {},
         }
     }
+}
+
+// Run docker-cli POC unit tests (plain Lua) and integration comparisons vs official docker.
+// Wired into the top-level `test` step.
+fn runDockerCliPocTests(builder: *std.Build, test_step: *std.Build.Step, pkg_exe: *std.Build.Step.Compile) !void {
+    try runDockerCliUnitTests(builder, test_step);
+    try runDockerCliIntegrationTests(builder, test_step, pkg_exe);
+}
+
+// Unit tests under tests/docker-cli/unit - no Docker daemon required.
+// Requires a system Lua interpreter (`lua`, `lua5.4`, or `lua5.3`).
+fn runDockerCliUnitTests(builder: *std.Build, test_step: *std.Build.Step) !void {
+    const lua = builder.findProgram(.{ .names = &.{ "lua", "lua5.4", "lua5.3" } }) orelse return error.InstallLuaPlease;
+
+    const run_all = builder.pathResolve(&.{ "tests", "docker-cli", "unit", "run_all.lua" });
+    var run = builder.addSystemCommand(&.{ lua, run_all });
+    run.step.name = "run tests/docker-cli/unit/run_all.lua";
+    run.has_side_effects = true;
+    run.setCwd(builder.path("."));
+    run.expectExitCode(0);
+    test_step.dependOn(&run.step);
+}
+
+// Integration: build and run the Zig tester that compares the POC with the official
+// Docker CLI (replaces tests/docker-cli/integration/compare_with_docker.sh).
+// Soft-skips checks that need a daemon when Docker is unavailable; still fails on POC mismatches.
+fn runDockerCliIntegrationTests(builder: *std.Build, test_step: *std.Build.Step, pkg_exe: *std.Build.Step.Compile) !void {
+    const tester_path = builder.pathResolve(&.{ "tests", "docker-cli", "integration", "tester.zig" });
+    const tester_mod = builder.createModule(.{
+        .root_source_file = builder.path(tester_path),
+        .target = builder.graph.host,
+        .optimize = .debug,
+    });
+    const tester_exe = builder.addExecutable(.{
+        .name = "docker_cli_integration_tester",
+        .root_module = tester_mod,
+    });
+
+    var tester = builder.addRunArtifact(tester_exe);
+    tester.step.name = builder.fmt("run {s}", .{tester_path});
+    tester.has_side_effects = true;
+    // Prefer the just-built package binary (path injected as argv[1])
+    tester.addArtifactArg(pkg_exe);
+    tester.addFileArg2(builder.path(builder.pathResolve(&.{ "docker", "docker-cli.lua" })), .{});
+    tester.expectExitCode(0);
+    test_step.dependOn(&tester.step);
 }

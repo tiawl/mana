@@ -46,5 +46,7 @@ docker.networks = docker.network.ls_task
 docker.volumes = docker.volume.ls_task
 docker.info    = docker.system.info_task
 docker.version_info = docker.system.version_task   -- avoid clash with module field
+docker.run     = docker.container.run_task
+docker.build   = docker.builder.build_task
 
 return docker
